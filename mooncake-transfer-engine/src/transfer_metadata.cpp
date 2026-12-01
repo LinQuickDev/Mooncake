@@ -666,6 +666,8 @@ int TransferMetadata::encodeSegmentDesc(const SegmentDesc &desc,
         }
         segmentJSON["buffers"] = buffersJSON;
         segmentJSON["priority_matrix"] = desc.topology.toJson();
+        if (!desc.ub_backend.empty())
+            segmentJSON["ub_backend"] = desc.ub_backend;
     } else if (segmentJSON["protocol"] == "tcp" ||
                segmentJSON["protocol"] == "flagcx") {
         Json::Value buffersJSON(Json::arrayValue);
@@ -1149,6 +1151,10 @@ TransferMetadata::decodeSegmentDesc(Json::Value &segmentJSON,
                          << segment_name << " protocol " << desc->protocol;
         }
     } else if (desc->protocol == "ub") {
+        if (segmentJSON.isMember("ub_backend") &&
+            segmentJSON["ub_backend"].isString()) {
+            desc->ub_backend = segmentJSON["ub_backend"].asString();
+        }
         for (const auto &deviceJSON : segmentJSON["devices"]) {
             DeviceDesc device;
             device.name = deviceJSON["name"].asString();
@@ -1489,7 +1495,7 @@ bool TransferMetadata::SegmentDesc::operator==(const SegmentDesc &other) const {
            devices == other.devices && topology == other.topology &&
            buffers == other.buffers && nvmeof_buffers == other.nvmeof_buffers &&
            cxl_name == other.cxl_name && cxl_base_addr == other.cxl_base_addr &&
-           rank_info == other.rank_info &&
+           ub_backend == other.ub_backend && rank_info == other.rank_info &&
            tcp_data_host == other.tcp_data_host &&
            tcp_data_port == other.tcp_data_port &&
            tcp_proto_version == other.tcp_proto_version &&

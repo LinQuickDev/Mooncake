@@ -121,6 +121,13 @@ option(
 if(USE_UB_MOCK AND NOT USE_UB)
   message(FATAL_ERROR "USE_UB_MOCK requires USE_UB=ON")
 endif()
+option(
+  USE_UB_OBMM
+  "build the OBMM load/store backend of the UB transport, selected at runtime by MC_UB_BACKEND=obmm"
+  OFF)
+if(USE_UB_OBMM AND NOT USE_UB)
+  message(FATAL_ERROR "USE_UB_OBMM requires USE_UB=ON")
+endif()
 option(USE_SUNRISE
        "option for enabling gpu features for Sunrise GPU with Tang runtime" OFF)
 option(USE_ENFLAME
@@ -158,6 +165,10 @@ if(USE_UB)
   add_compile_definitions(USE_UB)
   message(STATUS "ub transport is enabled")
   include(${CMAKE_CURRENT_LIST_DIR}/FindUrma.cmake)
+endif()
+if(USE_UB_OBMM)
+  add_compile_definitions(USE_UB_OBMM)
+  message(STATUS "ub transport OBMM backend is enabled")
 endif()
 
 if(USE_EFA)
