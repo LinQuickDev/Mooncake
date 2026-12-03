@@ -651,6 +651,15 @@ if(USE_UB)
                                   pthread)
   target_include_directories(ub_large_seg_unit_test PRIVATE ${urma_INCLUDE_DIR})
   add_test(NAME ub_large_seg_unit_test COMMAND ub_large_seg_unit_test)
+
+  if(USE_UB_OBMM)
+    add_executable(ub_obmm_unit_test ${WORKSPACE}/ub_obmm_unit_test.cpp)
+    target_link_libraries(
+      ub_obmm_unit_test PUBLIC transfer_engine gtest gtest_main glog::glog
+                               pthread)
+    target_include_directories(ub_obmm_unit_test PRIVATE ${urma_INCLUDE_DIR})
+    add_test(NAME ub_obmm_unit_test COMMAND ub_obmm_unit_test)
+  endif()
 endif()
 
 if(USE_SUNRISE)

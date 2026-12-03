@@ -1,6 +1,9 @@
 set(UB_ALLOCATOR_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/ub_allocator.cpp")
 file(GLOB UB_SOURCES "*.cpp" "urma/urma_endpoint.cpp")
 list(REMOVE_ITEM UB_SOURCES "${UB_ALLOCATOR_SOURCE}")
+if(USE_UB_OBMM)
+  list(APPEND UB_SOURCES "obmm/obmm_context.cpp")
+endif()
 
 add_library(ub_allocator OBJECT "${UB_ALLOCATOR_SOURCE}")
 target_include_directories(
