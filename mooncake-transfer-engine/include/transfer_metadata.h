@@ -149,6 +149,8 @@ class TransferMetadata {
         // this is for cxl.
         std::string cxl_name;
         uint64_t cxl_base_addr;
+        // this is for ub: "obmm" for the load/store backend, empty for URMA.
+        std::string ub_backend;
         // TODO : make these two a union or a std::variant
         std::string timestamp;
         // this is for ascend
