@@ -22,9 +22,11 @@
 #include <unistd.h>
 
 #include <algorithm>
+#include <cctype>
 #include <cerrno>
 #include <cstring>
 #include <fstream>
+#include <limits>
 #include <sstream>
 
 #include "buffer_range_index.h"
@@ -41,10 +43,15 @@ constexpr size_t kDefaultCopyThreads = 4;
 
 std::optional<uint64_t> parseUnsigned(const std::string& text, int base) {
     if (text.empty()) return std::nullopt;
+    const char* begin = text.c_str();
+    while (std::isspace(static_cast<unsigned char>(*begin))) ++begin;
+    // strtoull() accepts a leading minus sign and wraps it into a huge
+    // unsigned value. Configuration sizes and thread counts must not do that.
+    if (*begin == '-') return std::nullopt;
     errno = 0;
     char* end = nullptr;
-    unsigned long long value = std::strtoull(text.c_str(), &end, base);
-    if (errno || end == text.c_str()) return std::nullopt;
+    unsigned long long value = std::strtoull(begin, &end, base);
+    if (errno || end == begin) return std::nullopt;
     while (*end == ' ' || *end == '\n') ++end;
     if (*end != '\0') return std::nullopt;
     return static_cast<uint64_t>(value);
@@ -54,7 +61,7 @@ size_t envSize(const char* name, size_t fallback) {
     const char* value = std::getenv(name);
     if (!value || !*value) return fallback;
     auto parsed = parseUnsigned(value, 10);
-    if (!parsed) {
+    if (!parsed || *parsed > std::numeric_limits<size_t>::max()) {
         LOG(WARNING) << "ObmmContext: ignoring invalid " << name << "="
                      << value;
         return fallback;

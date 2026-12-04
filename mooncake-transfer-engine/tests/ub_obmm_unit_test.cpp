@@ -333,6 +333,28 @@ TEST_F(UbObmmTest, InstallFailsWhenDeviceIsMissing) {
     EXPECT_NE(node.install_rc, 0);
 }
 
+TEST_F(UbObmmTest, NegativeCopyThreadsFallsBackToDefault) {
+    TempDevice dev;
+    ScopedEnv threads("MC_UB_OBMM_COPY_THREADS", "-1");
+    Node node(store_, "10.0.0.1:12001", dev.path());
+    EXPECT_EQ(node.install_rc, 0);
+}
+
+TEST_F(UbObmmTest, UnknownTargetFailsTheTransfer) {
+    TempDevice dev;
+    Node node(store_, "10.0.0.1:12001", dev.path());
+    ASSERT_EQ(node.install_rc, 0);
+    std::vector<char> payload(4096, 6);
+    ASSERT_EQ(node.registerBuffer(payload.data(), payload.size()), 0);
+
+    TransferStatus status;
+    Status submit = node.transfer(TransferRequest::WRITE, payload.data(),
+                                  static_cast<Transport::SegmentID>(123456), 0,
+                                  payload.size(), &status);
+    EXPECT_EQ(submit, Status::OK());
+    EXPECT_EQ(status.s, TransferStatusEnum::FAILED);
+}
+
 TEST_F(UbObmmTest, InstallPublishesObmmSegment) {
     TempDevice dev;
     Node node(store_, "10.0.0.1:12001", dev.path());
