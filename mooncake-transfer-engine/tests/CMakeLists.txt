@@ -664,6 +664,17 @@ if(USE_UB)
                                   pthread)
   target_include_directories(ub_large_seg_unit_test PRIVATE ${urma_INCLUDE_DIR})
   add_test(NAME ub_large_seg_unit_test COMMAND ub_large_seg_unit_test)
+
+  # Async-event recovery (#6272). Drives events through the test hooks of the
+  # mock URMA, which is only linked when liburma.so is not found.
+  if(NOT URMA_LIBRARY)
+    add_executable(ub_async_event_test ${WORKSPACE}/ub_async_event_test.cpp)
+    target_link_libraries(
+      ub_async_event_test PUBLIC transfer_engine gtest gtest_main glog::glog
+                                 pthread)
+    target_include_directories(ub_async_event_test PRIVATE ${urma_INCLUDE_DIR})
+    add_test(NAME ub_async_event_test COMMAND ub_async_event_test)
+  endif()
 endif()
 
 if(USE_SUNRISE)

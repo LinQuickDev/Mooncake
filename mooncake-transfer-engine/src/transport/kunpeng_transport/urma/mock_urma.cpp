@@ -1,4 +1,6 @@
 #include "urma_api.h"
+#include <fcntl.h>
+#include <unistd.h>
 #include <algorithm>
 #include <atomic>
 #include <cstring>
@@ -25,6 +27,20 @@ std::map<urma_jfr_t *, int> jfr_map;
 std::map<urma_target_seg_t *, int> seg_map;
 std::map<urma_jetty_t *, int> jetty_map;
 std::map<urma_target_jetty_t *, int> target_jetty_map;
+
+// Async events: each context gets a non-blocking pipe as its async fd. One
+// byte written to the pipe stands for one kernel wake-up, so a test can queue
+// several events behind a single wake-up, as happens when events arrive
+// before the monitor thread returns from epoll_wait.
+struct AsyncEventState {
+    int write_fd = -1;
+    std::deque<urma_async_event_type_t> events;
+};
+std::mutex g_async_mutex;
+std::map<urma_context_t *, AsyncEventState> async_state_map;
+std::atomic<int> g_acked_async_events{0};
+std::atomic<int> g_port_state{URMA_PORT_ACTIVE};
+std::atomic<int> g_query_device_count{0};
 
 urma_device_attr_t mock_device_attr = {
     .guid = {.raw = {10}},
@@ -166,6 +182,9 @@ urma_status_t urma_query_device(urma_device_t *device,
     mock_device_attr.dev_cap.max_jfc = 1024;
     mock_device_attr.dev_cap.max_jetty = 1024;
     memcpy(attr, &mock_device_attr, sizeof(urma_device_attr_t));
+    attr->port_attr[0].state =
+        static_cast<urma_port_state_t>(g_port_state.load());
+    g_query_device_count.fetch_add(1);
     return URMA_SUCCESS;
 }
 
@@ -190,10 +209,16 @@ urma_context_t *urma_create_context(urma_device_t *device, uint32_t eid_index) {
     if (!device) {
         return nullptr;
     }
+    int fds[2];
+    if (pipe2(fds, O_NONBLOCK | O_CLOEXEC) != 0) {
+        return nullptr;
+    }
     urma_context_t *ctx = new urma_context_t;
-    ctx->async_fd = 0;
+    ctx->async_fd = fds[0];
     ctx->dev = device;
     context_map[ctx] = 1;
+    std::lock_guard<std::mutex> async_lock(g_async_mutex);
+    async_state_map[ctx].write_fd = fds[1];
     return ctx;
 }
 
@@ -203,6 +228,15 @@ urma_status_t urma_delete_context(urma_context_t *ctx) {
         return URMA_EINVAL;
     }
     context_map.erase(ctx);
+    {
+        std::lock_guard<std::mutex> async_lock(g_async_mutex);
+        auto it = async_state_map.find(ctx);
+        if (it != async_state_map.end()) {
+            close(it->second.write_fd);
+            async_state_map.erase(it);
+        }
+    }
+    close(ctx->async_fd);
     delete ctx;
     return URMA_SUCCESS;
 }
@@ -336,10 +370,51 @@ urma_status_t urma_get_async_event(urma_context_t *ctx,
     if (context_map.find(ctx) == context_map.end()) {
         return URMA_EINVAL;
     }
-    return URMA_ETIMEOUT;
+    std::lock_guard<std::mutex> async_lock(g_async_mutex);
+    auto &state = async_state_map[ctx];
+    if (state.events.empty()) {
+        return URMA_EAGAIN;
+    }
+    memset(event, 0, sizeof(*event));
+    event->urma_ctx = ctx;
+    event->event_type = state.events.front();
+    state.events.pop_front();
+    // Consume the wake-up byte if there is one; several events may share it.
+    char byte;
+    (void)!read(ctx->async_fd, &byte, 1);
+    return URMA_SUCCESS;
 }
 
-void urma_ack_async_event(urma_async_event_t *event) {}
+void urma_ack_async_event(urma_async_event_t *event) {
+    if (event) g_acked_async_events.fetch_add(1);
+}
+
+// Test hooks, declared in tests that run against the mock.
+extern "C" void mock_urma_inject_async_events(const int *types, int count,
+                                              int wakeups) {
+    std::lock_guard<std::mutex> async_lock(g_async_mutex);
+    for (auto &entry : async_state_map) {
+        for (int i = 0; i < count; ++i) {
+            entry.second.events.push_back(
+                static_cast<urma_async_event_type_t>(types[i]));
+        }
+        for (int i = 0; i < wakeups; ++i) {
+            (void)!write(entry.second.write_fd, "x", 1);
+        }
+    }
+}
+
+extern "C" int mock_urma_acked_async_events() {
+    return g_acked_async_events.load();
+}
+
+extern "C" void mock_urma_set_port_state(int state) {
+    g_port_state.store(state);
+}
+
+extern "C" int mock_urma_query_device_count() {
+    return g_query_device_count.load();
+}
 
 urma_jetty_t *urma_create_jetty(urma_context_t *ctx, urma_jetty_cfg_t *cfg) {
     std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
