@@ -125,6 +125,9 @@ printf '{"operation":"%s","target":"%s"}\n' \
     "$operation" "$target_segment" >"$result_file"
 printf '{"operation":"%s","target":"%s","case":2}\n' \
     "$operation" "$target_segment" >>"$result_file"
+if [[ -n "${MOCK_POLL_DIR:-}" ]]; then
+    while [[ ! -f "${result_file%.jsonl}.pid.finish" ]]; do sleep 0.01; done
+fi
 MOCK
 chmod +x "$MOCK_TEBENCH"
 
@@ -145,8 +148,28 @@ for tebench_path in "" "./mock-tebench"; do
     test ! -e "$REMOTE_DIR"
 done
 
+mkdir "$TEST_DIR/poll-bin"
+cat >"$TEST_DIR/poll-bin/cat" <<'MOCK_CAT'
+#!/usr/bin/env bash
+set -eu
+
+case "$1" in
+    "$MOCK_POLL_DIR"/*-initiator-*.pid)
+        # Finish after the poll has checked for .rc and reached the PID read.
+        : >"$1.finish"
+        for ((attempt = 0; attempt < 500; ++attempt)); do
+            [[ -e "$1" ]] || break
+            sleep 0.01
+        done
+        ;;
+esac
+exec /bin/cat "$@"
+MOCK_CAT
+chmod +x "$TEST_DIR/poll-bin/cat"
+
 RESULT_DIR="$TEST_DIR/results"
-"$SCRIPT_PATH" --run-id="$RUN_ID" --topology=m2n \
+PATH="$TEST_DIR/poll-bin:$PATH" MOCK_POLL_DIR="$REMOTE_DIR" \
+    "$SCRIPT_PATH" --run-id="$RUN_ID" --topology=m2n \
     --targets=local --initiators=local --tebench="$MOCK_TEBENCH" \
     --verify-data --duration=1 --total-buffer-size=4096 \
     --result-dir="$RESULT_DIR"

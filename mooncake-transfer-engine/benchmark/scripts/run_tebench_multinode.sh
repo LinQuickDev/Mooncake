@@ -825,9 +825,11 @@ rc_file="$1"
 pid_file="$2"
 if [[ -f "$rc_file" ]]; then
     printf 'RC=%s\n' "$(cat "$rc_file")"
-elif [[ -f "$pid_file" ]] &&
-     kill -0 "$(cat "$pid_file")" 2>/dev/null; then
+elif pid="$(cat "$pid_file" 2>/dev/null)" && kill -0 "$pid" 2>/dev/null; then
     echo "STATE=RUNNING"
+elif [[ -f "$rc_file" ]]; then
+    # The initiator can write the exit code and remove its PID during this poll.
+    printf 'RC=%s\n' "$(cat "$rc_file")"
 else
     echo "STATE=EXITED"
 fi
