@@ -1,3 +1,4 @@
+#include "common/prefix_matcher.h"
 #include "master_service.h"
 #include "config/replica_selection_config.h"
 
@@ -36,16 +37,13 @@
 #include "config/dfs_enablement_config.h"
 #include "config/master_metadata_config.h"
 #include "environ.h"
-#include "segment.h"
+#include "placement/replica_allocator.h"
 #include "segment/region_driver.h"
 // nof_runtime.h is compiled unconditionally (returns a null initiator in
 // non-USE_NOF builds); MasterService::DefaultProbeNofSegment relies on that.
 #include "nof/nof_runtime.h"
 #include "ha/ha_types.h"
-#include "ha/kv/ha_kv_backend_factory.h"
-#include "ha/oplog/oplog_batch_storage.h"
-#include "ha/oplog/batch_oplog_pruning_worker.h"
-#include "ha/oplog/ordered_oplog_writer.h"
+#include "ha/oplog/oplog_types.h"
 #include "types.h"
 #include "common/zstd_util.h"
 #include "common/file_util.h"
@@ -558,7 +556,7 @@ struct MasterService::MemoryEviction {
     // allocation, the round only frees what is already on disk
     // (kWaitForLandings). Pacing and backoff are the coordinator's.
     AsyncRound RunAsyncRound() {
-        const StorageUsage usage = service.segment_manager_.GetMemoryUsage();
+        const StorageUsage usage = service.segment_pool_.GetMemoryUsage();
         if (usage.capacity_bytes == 0) {
             return {};
         }
@@ -739,6 +737,30 @@ struct MasterService::KvcsDfsEviction {
     eviction::Evictor evictor;
 };
 
+namespace {
+
+RegionDriverRegistry CreateMasterRegionDrivers(
+    const MasterServiceConfig& config) {
+    RegionDriverConfig driver_config;
+    driver_config.memory_allocator = config.memory_allocator;
+    if (config.enable_cxl) {
+        driver_config.cxl =
+            CxlRegionDriverConfig{config.cxl_path, config.cxl_size};
+    }
+#ifdef USE_NOF
+    driver_config.enable_nof = true;
+#endif
+    auto drivers = CreateRegionDrivers(driver_config);
+    LOG_IF(FATAL, !drivers) << "Failed to initialize region drivers: "
+                            << static_cast<int>(drivers.error());
+    if (config.enable_cxl) {
+        VLOG(1) << "action=start_cxl_global_allocator";
+    }
+    return std::move(*drivers);
+}
+
+}  // namespace
+
 MasterService::MasterService() : MasterService(MasterServiceConfig()) {}
 
 MasterService::MasterService(const MasterServiceConfig& config)
@@ -747,12 +769,13 @@ MasterService::MasterService(const MasterServiceConfig& config)
                       config.weight_migration_max_bytes_per_round),
       graceful_unmount_scheduler_(
           [this](const GracefulUnmountDeadlineRecord& record) {
-              auto result =
-                  this->UnmountSegment(record.segment_id, record.client_id);
+              auto result = this->CompleteGracefulUnmount(
+                  record.segment_id, record.client_id, record.generation);
               if (!result.has_value()) {
                   LOG(WARNING)
                       << "Failed to complete graceful unmount, segment_id="
                       << record.segment_id << ", client_id=" << record.client_id
+                      << ", generation=" << record.generation
                       << ", error=" << toString(result.error());
               }
           }),
@@ -777,9 +800,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
       nof_eviction_high_watermark_ratio_(
           config.nof_eviction_high_watermark_ratio),
       view_version_(config.view_version),
-      client_offboarding_worker_([this](ClientOffboardingJob& job) {
-          return ProcessClientOffboardingJob(job);
-      }),
       client_sessions_(std::chrono::seconds(config.client_active_ttl_sec),
                        std::chrono::seconds(config.client_suspicion_ttl_sec),
                        [this] { return AdmitsBusinessWorkers(); }),
@@ -799,7 +819,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
       weight_management_mutations_enabled_(
           !enable_oplog_ ||
           config.weight_management_oplog_capability_confirmed),
-      oplog_batch_max_entries_(config.oplog_batch_max_entries),
       restore_repair_durable_timeout_ms_(
           config.restore_repair_durable_timeout_ms),
       cluster_id_(config.cluster_id),
@@ -808,26 +827,34 @@ MasterService::MasterService(const MasterServiceConfig& config)
       quota_bytes_(config.quota_bytes),
       enable_multi_tenants_(config.enable_multi_tenants),
       offload_config_(config.offload_config),
-      segment_manager_(config.memory_allocator, config.enable_cxl),
-      nof_segment_manager_(config.memory_allocator),
+      segment_pool_(CreateMasterRegionDrivers(config)),
+      local_ssd_manager_(config.offload_config.enable_offload &&
+                         config.offload_config.offload_ordered_buckets),
       memory_allocator_type_(config.memory_allocator),
       allocation_strategy_type_(config.enable_cxl
                                     ? AllocationStrategyType::CXL
                                     : config.allocation_strategy_type),
-      allocation_strategy_(CreateAllocationStrategy(allocation_strategy_type_,
-                                                    local_ssd_manager_)),
       put_start_discard_timeout_sec_(config.put_start_discard_timeout_sec),
       put_start_release_timeout_sec_(config.put_start_release_timeout_sec),
       task_manager_(config.task_manager_config),
       drain_job_deadline_scheduler_([this](const std::weak_ptr<DrainJob>& job) {
           HandleDrainJobTimeout(job);
       }),
-      batch_oplog_writer_factory_(
-          [](OrderedOpLogWriterConfig writer_config,
-             OrderedOpLogWriter::WriteBatchFn write_batch) {
-              return std::make_unique<OrderedOpLogWriter>(
-                  std::move(writer_config), std::move(write_batch));
-          }) {
+      ha_journal_(HaJournalConfig{
+          .enabled = enable_oplog_,
+          .multi_tenant = config.enable_multi_tenants,
+          .cluster_id = config.cluster_id,
+          .max_entries_per_batch = config.oplog_batch_max_entries,
+          .view_version = config.view_version,
+          .ha_backend_type = config.ha_backend_type,
+          .ha_backend_connstring = config.ha_backend_connstring,
+          .ha_redis_expected_replicas_per_shard =
+              config.ha_redis_expected_replicas_per_shard,
+      }),
+      client_offboarding_worker_(client_sessions_,
+                                 [this](ClientOffboardingJob& job) {
+                                     return ProcessClientOffboardingJob(job);
+                                 }) {
     if (default_kv_soft_pin_ttl_ > max_kv_soft_pin_ttl_) {
         LOG(ERROR) << "Invalid soft-pin TTL configuration: default="
                    << default_kv_soft_pin_ttl_
@@ -991,6 +1018,10 @@ MasterService::MasterService(const MasterServiceConfig& config)
                       << ", stall_ms=" << async_offload.stall_window.count();
         }
     }
+    if (local_ssd_manager_.ordered_offloads()) {
+        LOG(INFO) << "offload_ordered_buckets: offload tasks are handed to "
+                     "the clients in enqueue order";
+    }
     // With offload-on-evict and offload_force_evict, a round that has queued
     // offload_cap_ratio of the offloading queue limit lets the rest of the
     // memory it takes go without an offload.
@@ -1051,45 +1082,12 @@ MasterService::MasterService(const MasterServiceConfig& config)
     kv_events_enabled_ = kv_event_publisher_ && kv_event_publisher_->enabled();
     kv_track_tenant_epochs_ = kv_events_enabled_;
 
-    if (enable_oplog_ && !cluster_id_.empty()) {
-        if (config.ha_backend_connstring.empty()) {
-            LOG(INFO) << "Skipping automatic batch-record OpLog writer "
-                         "initialization; no HA backend connstring configured";
-        } else {
-            auto backend_type = ha::ParseHABackendType(config.ha_backend_type);
-            if (!backend_type.has_value()) {
-                throw std::runtime_error(
-                    "failed to create HA batch-record OpLog writer: invalid "
-                    "HA backend");
-            }
-            auto backend = CreateHaKvBackend(ha::HABackendSpec{
-                .type = backend_type.value(),
-                .connstring = config.ha_backend_connstring,
-                .cluster_namespace = cluster_id_,
-                .ha_redis_expected_replicas_per_shard =
-                    config.ha_redis_expected_replicas_per_shard,
-            });
-            if (!backend) {
-                throw std::runtime_error(fmt::format(
-                    "failed to create HA batch-record OpLog writer: {}",
-                    toString(backend.error())));
-            }
-            // Direct MasterService construction has no leadership session;
-            // supervisor-created services carry a non-zero acquired view.
-            ErrorCode err = InitializeBatchOpLogWriter(
-                std::move(backend.value()),
-                /*require_fenced_writer=*/view_version_ > 0);
-            if (err != ErrorCode::OK) {
-                throw std::runtime_error(fmt::format(
-                    "failed to create HA batch-record OpLog writer: {}",
-                    toString(err)));
-            }
-        }
+    if (ErrorCode err = ha_journal_.Initialize(); err != ErrorCode::OK) {
+        throw std::runtime_error(
+            fmt::format("failed to create HA batch-record OpLog writer: {}",
+                        toString(err)));
     }
 
-    CHECK(client_sessions_.AddListener([this](const ClientSessionEvent& event) {
-        OnClientSessionChanged(event);
-    }));
     // Start these owned lifecycles before any raw std::thread so a startup
     // failure can unwind the constructor normally instead of encountering
     // joinable thread destructors. Cleanup must be able to accept work before
@@ -1152,16 +1150,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
             MasterMetricManager::instance().inc_total_file_capacity(
                 config.global_file_segment_size);
         }
-    }
-
-    if (config.enable_cxl) {
-        allocation_strategy_ = std::make_shared<CxlAllocationStrategy>();
-        const auto result = segment_manager_.initializeCxlAllocator(
-            config.cxl_path, config.cxl_size);
-        LOG_IF(FATAL, result != ErrorCode::OK)
-            << "Failed to initialize CXL allocator: "
-            << static_cast<int>(result);
-        VLOG(1) << "action=start_cxl_global_allocator";
     }
 }
 
@@ -1287,15 +1275,14 @@ void MasterService::InitDfsAllocatorFromEnvironment(
 }
 
 MasterService::~MasterService() {
-    StopBatchOpLogPruningWorker();
+    ha_journal_.RequestStop();
     // Stop and join the threads
     eviction_running_ = false;
     if (memory_eviction_) {
         memory_eviction_->coordinator.Stop();
     }
-    // Stop publishing transitions and deliver what is already queued, while
-    // the offboarding worker can still accept the resulting jobs and the
-    // members the listener touches are still alive.
+    // Close publication after the final expiry pass. Offboarding can
+    // continue processing retirements while journal waiters are released.
     client_sessions_.Stop();
 
     task_cleanup_running_ = false;
@@ -1309,9 +1296,7 @@ MasterService::~MasterService() {
     // before joining workers that may be waiting for an OpLog publication.
     // This releases publication waiters; in-flight backend I/O still follows
     // the writer's shutdown contract and is not cancelled by the worker flag.
-    if (ordered_oplog_writer_) {
-        ordered_oplog_writer_->Stop();
-    }
+    ha_journal_.Stop();
     drain_job_deadline_scheduler_.Stop();
     graceful_unmount_scheduler_.Stop();
     replica_cleanup_worker_.Stop();
@@ -1353,59 +1338,28 @@ MasterService::~MasterService() {
     // release their capacity contribution so the process-lifetime
     // MasterMetricManager stays consistent when the next leadership term
     // constructs a fresh MasterService and the clients remount.
-    segment_manager_.releaseCapacityMetrics();
+    segment_pool_.ReleaseCapacityMetrics();
 
     client_sessions_.Reset();
 }
 
 void MasterService::SetBatchOpLogTerminalCallback(
     OrderedOpLogWriter::TerminalCallback callback) {
-    if (ordered_oplog_writer_) {
-        ordered_oplog_writer_->SetTerminalCallback(std::move(callback));
-    }
+    ha_journal_.SetTerminalCallback(std::move(callback));
 }
 
 ErrorCode MasterService::StartBatchOpLogPruningWorker(
     uint64_t chunk_batch_count, uint64_t max_batches_per_second) {
-    std::lock_guard lock(batch_oplog_pruning_mutex_);
-    if (batch_oplog_pruning_stop_requested_) {
-        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
-    }
-    if (chunk_batch_count == 0 || max_batches_per_second == 0 ||
-        !batch_oplog_storage_) {
-        return ErrorCode::INVALID_PARAMS;
-    }
-    if (!batch_oplog_pruning_worker_) {
-        batch_oplog_pruning_worker_ = std::make_unique<BatchOpLogPruningWorker>(
-            *batch_oplog_storage_, chunk_batch_count, max_batches_per_second);
-    }
-    return batch_oplog_pruning_worker_->Start();
+    return ha_journal_.StartPruning(chunk_batch_count, max_batches_per_second);
 }
 
 void MasterService::RequestStopBatchOpLogPruningWorker() {
-    std::lock_guard lock(batch_oplog_pruning_mutex_);
-    batch_oplog_pruning_stop_requested_ = true;
-    if (batch_oplog_pruning_worker_) {
-        batch_oplog_pruning_worker_->RequestStop();
-    }
+    ha_journal_.RequestStop();
 }
 
-void MasterService::StopBatchOpLogPruningWorker() {
-    std::unique_ptr<BatchOpLogPruningWorker> worker;
-    {
-        std::lock_guard lock(batch_oplog_pruning_mutex_);
-        batch_oplog_pruning_stop_requested_ = true;
-        if (batch_oplog_pruning_worker_) {
-            batch_oplog_pruning_worker_->RequestStop();
-            worker = std::move(batch_oplog_pruning_worker_);
-        }
-    }
-    if (worker) worker->Stop();
-}
+void MasterService::StopBatchOpLogPruningWorker() { ha_journal_.Stop(); }
 
-void MasterService::StopBatchOpLogWriter() {
-    if (ordered_oplog_writer_) ordered_oplog_writer_->Stop();
-}
+void MasterService::StopBatchOpLogWriter() { ha_journal_.Stop(); }
 
 TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
     TieredStorageUsageSnapshot snapshot;
@@ -1414,9 +1368,9 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
         // across the snapshot so a concurrent restore cannot swap the standby
         // accounting between the mount snapshot and the merge below.
         std::shared_lock<std::shared_mutex> state_lock(master_state_mutex_);
-        snapshot.memory = segment_manager_.GetMemoryUsageSnapshot();
+        snapshot.memory = segment_pool_.GetMemoryUsageSnapshot();
         // Standby-restored memory is not mounted yet, so it has no allocator
-        // in the segment manager. Account for it from the restore bookkeeping
+        // in the segment pool. Account for it from the restore bookkeeping
         // until ReMountSegment folds it into the mounted allocators.
         orphaned_segments_.ForEachChargedSegment(
             [&](const std::string& segment, uint64_t bytes) {
@@ -1425,7 +1379,7 @@ TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
                 snapshot.memory.segments[segment].used_bytes += used;
             });
     }
-    snapshot.nof = nof_segment_manager_.GetUsageSnapshot();
+    snapshot.nof = segment_pool_.GetNoFUsageSnapshot();
     if (enable_dfs_ && dfs_allocator_ && dfs_allocator_->IsInitialized()) {
         snapshot.dfs = {
             .enabled = true,
@@ -1444,9 +1398,9 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
     -> tl::expected<void, ErrorCode> {
     // Reject writer backpressure before installing a segment. Otherwise the
     // primary can report success for a mount that standby replay never sees.
-    std::optional<OrderedOpLogWriter::Reservation> reservation;
+    std::optional<HaJournal::Reservation> reservation;
     std::optional<OpLogEntry> entry;
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         // A reservation guarantees capacity, not entry validity. Validate the
         // exact record before installing state that an idempotent retry skips.
         auto prepared =
@@ -1467,8 +1421,7 @@ auto MasterService::MountSegment(const Segment& segment, const UUID& client_id)
         {
             std::shared_lock<std::shared_mutex> snapshot_lock(
                 master_state_mutex_);
-            ScopedSegmentAccess segment_access =
-                segment_manager_.getSegmentAccess();
+            auto segment_access = segment_pool_.AcquireWriteAccess();
             LOG(INFO) << "client_id=" << client_id
                       << ", action=mount_segment, segment_name="
                       << segment.name;
@@ -1504,14 +1457,13 @@ auto MasterService::MountNoFSegment(const NoFSegment& segment,
                << ", error=nof_pool_disabled";
     return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
 #else
-    ScopedNoFSegmentAccess nof_segment_access =
-        nof_segment_manager_.getNoFSegmentAccess();
+    auto nof_segment_access = segment_pool_.AcquireWriteAccess();
 
     LOG(INFO) << "NoF segment mount: "
               << "client_id=" << client_id
               << ", action=mount_segment, segment_name=" << segment.name;
 
-    auto err = nof_segment_access.MountSegment(segment, client_id);
+    auto err = nof_segment_access.MountNoFSegment(segment, client_id);
     if (err == ErrorCode::SEGMENT_ALREADY_EXISTS) {
         // Return OK because this is an idempotent operation
         return {};
@@ -1527,9 +1479,14 @@ ErrorCode MasterService::ImportRemountAllocator(
     if (plan.descriptors.empty()) {
         return ErrorCode::OK;
     }
-    const RegionResourceSpec spec{plan.segment.id, plan.segment.name,
-                                  plan.segment.base, plan.segment.size,
-                                  plan.segment.te_endpoint};
+    const RegionResourceSpec spec{plan.segment.id,
+                                  plan.segment.name,
+                                  plan.segment.base,
+                                  plan.segment.size,
+                                  plan.segment.te_endpoint,
+                                  plan.segment.protocol,
+                                  nullptr,
+                                  std::nullopt};
     auto allocations = BuildRegionLiveAllocations(spec, plan.descriptors);
     if (!allocations) {
         return allocations.error();
@@ -1559,7 +1516,7 @@ MasterService::PrepareRemountPlans(const std::vector<Segment>& segments,
     std::unordered_map<const OrphanedSegment*, std::vector<size_t>>
         orphan_groups;
     {
-        auto segment_access = segment_manager_.getSegmentAccess();
+        auto segment_access = segment_pool_.AcquireWriteAccess();
         for (const auto& segment : segments) {
             auto standby_err = orphaned_segments_.Validate(segment);
             if (standby_err != ErrorCode::OK) {
@@ -1581,9 +1538,9 @@ MasterService::PrepareRemountPlans(const std::vector<Segment>& segments,
         plans.reserve(segments.size());
         for (size_t i = 0; i < segments.size(); ++i) {
             RemountSegmentPlan plan;
-            Segment authoritative;
-            if (segment_access.GetSegment(segments[i].id, authoritative)) {
-                plan.segment = std::move(authoritative);
+            if (const auto* mounted =
+                    segment_access.Catalog().Find(segments[i].id)) {
+                plan.segment = mounted->segment;
                 plan.old_allocator =
                     segment_access.GetAllocator(segments[i].id);
             } else {
@@ -1608,7 +1565,7 @@ MasterService::PrepareRemountPlans(const std::vector<Segment>& segments,
         // Fast path: no segment re-adopts a standby orphan, so mount directly
         // under shared master_state_mutex_ without ever taking unique_lock.
         if (orphan_groups.empty()) {
-            std::vector<ScopedSegmentAccess::RemountSegmentSpec> specs;
+            std::vector<SegmentPool::WriteAccess::RemountSegmentSpec> specs;
             specs.reserve(segments.size());
             for (const auto& segment : segments) {
                 specs.push_back({&segment, nullptr, nullptr});
@@ -1697,9 +1654,8 @@ tl::expected<bool, ErrorCode> MasterService::CommitRemountPlans(
     }
 
     {
-        ScopedSegmentAccess segment_access =
-            segment_manager_.getSegmentAccess();
-        std::vector<ScopedSegmentAccess::RemountSegmentSpec> specs;
+        auto segment_access = segment_pool_.AcquireWriteAccess();
+        std::vector<SegmentPool::WriteAccess::RemountSegmentSpec> specs;
         specs.reserve(plans.size());
         for (size_t i = 0; i < plans.size(); ++i) {
             if (segment_access.GetAllocator(segments[i].id) !=
@@ -1755,16 +1711,16 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
     -> tl::expected<void, ErrorCode> {
     // A remount can contain several segments. Admit the complete event group
     // before rebinding any of them, rather than silently logging only a prefix.
-    std::optional<OrderedOpLogWriter::Reservation> reservation;
+    std::optional<HaJournal::Reservation> reservation;
     std::vector<OpLogEntry> entries;
-    if (enable_oplog_ && ordered_oplog_writer_ && !segments.empty()) {
+    if (ha_journal_.IsActive() && !segments.empty()) {
         entries.reserve(segments.size());
         for (const auto& segment : segments) {
             auto prepared = BuildSegmentMountOpLogEntry(segment, segment.name);
             if (!prepared) return tl::make_unexpected(prepared.error());
             entries.push_back(std::move(*prepared));
         }
-        auto reserved = ordered_oplog_writer_->ReserveBatch(segments.size());
+        auto reserved = ha_journal_.Reserve(segments.size());
         if (!reserved) return tl::make_unexpected(reserved.error());
         reservation.emplace(std::move(reserved.value()));
     }
@@ -1812,8 +1768,7 @@ auto MasterService::ReMountSegment(const std::vector<Segment>& segments,
     }
 
     if (reservation) {
-        auto persisted = ordered_oplog_writer_->CommitBatch(
-            std::move(*reservation), std::move(entries), nullptr);
+        auto persisted = reservation->Commit(std::move(entries), nullptr);
         if (!persisted) return tl::make_unexpected(persisted.error());
     }
     NotifyPolicyCapacityChanged();
@@ -1830,9 +1785,8 @@ auto MasterService::ReMountNoFSegment(const std::vector<NoFSegment>& segments,
                << ", error=nof_pool_disabled";
     return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
 #else
-    ScopedNoFSegmentAccess nof_segment_access =
-        nof_segment_manager_.getNoFSegmentAccess();
-    ErrorCode err = nof_segment_access.ReMountSegment(segments, client_id);
+    auto nof_segment_access = segment_pool_.AcquireWriteAccess();
+    ErrorCode err = nof_segment_access.ReMountNoFSegments(segments, client_id);
     if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
     }
@@ -1873,16 +1827,16 @@ tl::expected<TenantId, ErrorCode> MasterService::ResolveTenantIdForWrite(
 
 uint64_t MasterService::AllocatableMemoryBytes() {
     uint64_t capacity = 0;
-    ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
-    std::vector<std::pair<Segment, UUID>> segments;
-    if (segment_access.GetAllSegments(segments) != ErrorCode::OK) {
-        return 0;
-    }
-    for (const auto& [segment, _] : segments) {
-        if (capacity > std::numeric_limits<uint64_t>::max() - segment.size) {
+    auto read_access = segment_pool_.AcquireReadAccess();
+    for (const auto& mounted : read_access.Catalog().Regions()) {
+        if (!IsMemoryRegionKind(mounted.kind)) {
+            continue;
+        }
+        if (capacity >
+            std::numeric_limits<uint64_t>::max() - mounted.segment.size) {
             return std::numeric_limits<uint64_t>::max();
         }
-        capacity += segment.size;
+        capacity += mounted.segment.size;
     }
     return capacity;
 }
@@ -2809,27 +2763,6 @@ void MasterService::CleanupExpiredSoftPins(
     }
 }
 
-void MasterService::OnClientSessionChanged(const ClientSessionEvent& event) {
-    if (event.current != ClientLivenessState::OFFLINE) {
-        return;
-    }
-    const auto& client_id = event.client_id;
-    // The registry has already dropped its own state for this incarnation.
-    // Cancel graceful-unmount deadlines before terminal cleanup prepares the
-    // same segments. Everything that needs the snapshot or segment locks is
-    // the job's, so a long remount cannot stall event delivery.
-    graceful_unmount_scheduler_.RemoveIf(
-        [&client_id](const GracefulUnmountDeadlineRecord& pending) {
-            return pending.client_id == client_id;
-        });
-    // Only the job's completion removes the OFFLINE session and lifts the
-    // snapshot barrier.
-    ClientOffboardingJob job;
-    job.client_id = client_id;
-    job.retired_session = event.session;
-    client_offboarding_worker_.Schedule(std::move(job));
-}
-
 void MasterService::ClearInvalidHandles() {
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
     ClearInvalidHandlesLocked();
@@ -2925,6 +2858,14 @@ tl::expected<void, ErrorCode> MasterService::ClearStaleHandles(
 }
 
 bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
+    if (job.retry_count == 0) {
+        // Cancel deadlines before terminal cleanup prepares the same segments.
+        graceful_unmount_scheduler_.RemoveIf(
+            [&job](const GracefulUnmountDeadlineRecord& pending) {
+                return pending.client_id == job.client_id;
+            });
+    }
+
     std::unordered_set<UUID, boost::hash<UUID>> prepared_segment_ids;
     prepared_segment_ids.reserve(job.prepared_segments.size());
     for (const auto& prepared : job.prepared_segments) {
@@ -2938,41 +2879,41 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
             // Prepare whatever the client still owns and this job has not
             // prepared yet. The segments are enumerated again on every attempt
             // instead of being carried in the job.
-            ScopedSegmentAccess segment_access =
-                segment_manager_.getSegmentAccess();
+            auto segment_access = segment_pool_.AcquireWriteAccess();
             std::vector<Segment> segments;
-            if (segment_access.GetClientSegments(job.client_id, segments) !=
-                ErrorCode::OK) {
-                segments.clear();
+            for (const auto& mounted :
+                 segment_access.Catalog().ClientRegions(job.client_id)) {
+                if (IsMemoryRegionKind(mounted.kind)) {
+                    segments.push_back(mounted.segment);
+                }
             }
             bool unprepared_segment = false;
             for (const auto& segment : segments) {
                 if (prepared_segment_ids.contains(segment.id)) {
                     continue;
                 }
-                size_t metrics_dec_capacity = 0;
-                const auto err = segment_access.PrepareUnmountSegment(
-                    segment.id, metrics_dec_capacity);
-                if (err == ErrorCode::OK) {
+                auto txn = segment_access.PrepareUnmount(
+                    segment.id, job.client_id, RegionMedia::MEMORY);
+                if (txn.has_value()) {
                     job.prepared_segments.push_back(
                         {.segment_id = segment.id,
                          .segment_name = segment.name,
                          .transport_endpoint = segment.te_endpoint,
-                         .metrics_dec_capacity = metrics_dec_capacity});
+                         .unmount_txn = std::move(*txn)});
                     prepared_segment_ids.insert(segment.id);
                     continue;
                 }
-                if (err == ErrorCode::SEGMENT_NOT_FOUND) {
+                if (txn.error() == ErrorCode::SEGMENT_NOT_FOUND) {
                     continue;
                 }
                 // An existing unmount owns the preparation; retry later
                 // without taking over its capacity accounting or logging
                 // errors.
-                if (err != ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
+                if (txn.error() != ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
                     LOG(ERROR) << "client_id=" << job.client_id
                                << ", segment_name=" << segment.name
                                << ", action=prepare_client_offboarding"
-                               << ", error=" << toString(err);
+                               << ", error=" << toString(txn.error());
                 }
                 unprepared_segment = true;
             }
@@ -3043,11 +2984,12 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
 
         for (auto it = job.prepared_segments.begin();
              it != job.prepared_segments.end();) {
-            ScopedSegmentAccess segment_access =
-                segment_manager_.getSegmentAccess();
-            const auto commit_result = segment_access.CommitUnmountSegment(
-                it->segment_id, job.client_id, it->metrics_dec_capacity,
-                /*retain_name_registration=*/true);
+            ErrorCode commit_result = ErrorCode::OK;
+            if (it->unmount_txn) {
+                auto segment_access = segment_pool_.AcquireWriteAccess();
+                commit_result = it->unmount_txn->Commit(
+                    segment_access, /*retain_name_registration=*/true);
+            }
             if (commit_result != ErrorCode::OK &&
                 commit_result != ErrorCode::SEGMENT_NOT_FOUND) {
                 LOG(ERROR) << "client_id=" << job.client_id
@@ -3057,9 +2999,9 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
                 ++it;
                 continue;
             }
+            it->unmount_txn.reset();
 
-            if (enable_oplog_ && ordered_oplog_writer_ &&
-                !it->transport_endpoint.empty()) {
+            if (ha_journal_.IsActive() && !it->transport_endpoint.empty()) {
                 SegmentUnmountOp op{it->transport_endpoint};
                 auto bytes = struct_pack::serialize(op);
                 auto persist_result = AppendOpLogVisibleBeforeDurable(
@@ -3078,8 +3020,11 @@ bool MasterService::ProcessClientOffboardingJob(ClientOffboardingJob& job) {
             }
 
             cleanupHttpMetadata(it->segment_name);
-            segment_access.ReleaseUnmountedSegmentName(it->segment_id,
-                                                       it->segment_name);
+            {
+                auto segment_access = segment_pool_.AcquireWriteAccess();
+                segment_access.ReleaseUnmountedSegmentName(it->segment_id,
+                                                           it->segment_name);
+            }
             LOG(INFO) << "client_id=" << job.client_id
                       << ", segment_name=" << it->segment_name
                       << ", action=unmount_offline_mem_segment";
@@ -3162,50 +3107,77 @@ void MasterService::WeightReconciliationThreadFunc() {
 auto MasterService::UnmountSegment(const UUID& segment_id,
                                    const UUID& client_id)
     -> tl::expected<void, ErrorCode> {
-    // Capacity must be available before PrepareUnmountSegment releases the
-    // allocator. Returning an error afterwards would make retries unable to
-    // recover the missing retirement event from an already-deleted segment.
-    std::optional<OrderedOpLogWriter::Reservation> reservation;
+    return UnmountSegmentImpl(segment_id, client_id, std::nullopt);
+}
+
+auto MasterService::CompleteGracefulUnmount(const UUID& segment_id,
+                                            const UUID& client_id,
+                                            uint64_t generation)
+    -> tl::expected<void, ErrorCode> {
+    return UnmountSegmentImpl(segment_id, client_id, generation);
+}
+
+auto MasterService::UnmountSegmentImpl(
+    const UUID& segment_id, const UUID& client_id,
+    std::optional<uint64_t> expected_graceful_generation)
+    -> tl::expected<void, ErrorCode> {
+    // Capacity must be available before PrepareUnmount releases the allocator.
+    // Returning an error afterwards would make retries unable to recover the
+    // missing retirement event from an already-deleted segment.
+    std::optional<HaJournal::Reservation> reservation;
     std::optional<OpLogEntry> entry;
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         auto reserved = ReserveBatchOpLogSlot();
         if (!reserved) return tl::make_unexpected(reserved.error());
         reservation.emplace(std::move(reserved.value()));
     }
-    size_t metrics_dec_capacity = 0;  // to update the metrics
-
+    std::optional<RegionUnmountTxn> unmount_txn;
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
-    // 1. Prepare to unmount the segment by deleting its allocator
+    // 1. Prepare to unmount the segment by invalidating its lifetime
     {
-        ScopedSegmentAccess segment_access =
-            segment_manager_.getSegmentAccess();
-        Segment segment;
-        if (!segment_access.GetSegment(segment_id, segment)) {
+        auto segment_access = segment_pool_.AcquireWriteAccess();
+        const auto* mounted = segment_access.Catalog().Find(segment_id);
+        if (mounted == nullptr ||
+            !MatchesRegionMedia(mounted->kind, RegionMedia::MEMORY)) {
             return {};  // Unmount is idempotent for a missing segment.
         }
-        if (reservation && !segment.te_endpoint.empty()) {
-            SegmentUnmountOp op{segment.te_endpoint};
+        if (expected_graceful_generation.has_value() &&
+            (mounted->client_id != client_id ||
+             mounted->status != SegmentStatus::GRACEFULLY_UNMOUNTING ||
+             mounted->generation != *expected_graceful_generation)) {
+            return {};  // Stale graceful-unmount timer.
+        }
+        if (reservation && !mounted->segment.te_endpoint.empty()) {
+            SegmentUnmountOp op{mounted->segment.te_endpoint};
             auto bytes = struct_pack::serialize(op);
             entry.emplace();
             entry->op_type = OpType::SEGMENT_UNMOUNT;
             entry->tenant_id = TenantId::Default().value();
-            entry->object_key = segment.te_endpoint;
+            entry->object_key = mounted->segment.te_endpoint;
             entry->payload = std::string(bytes.begin(), bytes.end());
-            // PrepareUnmountSegment destroys the allocator, so validating at
+            // PrepareUnmount invalidates the allocator, so validating at
             // Commit would be too late to preserve state on a rejected entry.
             if (!ValidateOpLogBatchEntry(*entry)) {
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
         }
-        ErrorCode err = segment_access.PrepareUnmountSegment(
-            segment_id, metrics_dec_capacity);
-        if (err == ErrorCode::SEGMENT_NOT_FOUND) {
-            // Return OK because this is an idempotent operation
-            return {};
+        auto txn = expected_graceful_generation.has_value()
+                       ? segment_access.PrepareGracefulUnmountCompletion(
+                             segment_id, client_id,
+                             *expected_graceful_generation, RegionMedia::MEMORY)
+                       : segment_access.PrepareUnmount(segment_id, client_id,
+                                                       RegionMedia::MEMORY);
+        if (!txn) {
+            if (txn.error() == ErrorCode::SEGMENT_NOT_FOUND ||
+                (expected_graceful_generation.has_value() &&
+                 txn.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS)) {
+                // Return OK because unmount is idempotent or the timer is
+                // stale.
+                return {};
+            }
+            return tl::make_unexpected(txn.error());
         }
-        if (err != ErrorCode::OK) {
-            return tl::make_unexpected(err);
-        }
+        unmount_txn.emplace(std::move(*txn));
     }
 
     // A logged retirement schedules cleanup after durability below: its
@@ -3221,10 +3193,8 @@ auto MasterService::UnmountSegment(const UUID& segment_id,
 
     // 3. Commit the unmount operation
     {
-        ScopedSegmentAccess segment_access =
-            segment_manager_.getSegmentAccess();
-        auto err = segment_access.CommitUnmountSegment(segment_id, client_id,
-                                                       metrics_dec_capacity);
+        auto segment_access = segment_pool_.AcquireWriteAccess();
+        auto err = unmount_txn->Commit(segment_access);
         if (err != ErrorCode::OK) {
             return tl::make_unexpected(err);
         }
@@ -3245,36 +3215,33 @@ auto MasterService::GracefulUnmountSegment(const UUID& segment_id,
                                            uint64_t grace_period_ms)
     -> tl::expected<void, ErrorCode> {
     std::unique_lock<std::shared_mutex> lock(master_state_mutex_);
-    ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
+    auto segment_access = segment_pool_.AcquireWriteAccess();
 
-    // Verify ownership: the segment must belong to the calling client
-    std::vector<Segment> client_segments;
-    auto err = segment_access.GetClientSegments(client_id, client_segments);
-    if (err != ErrorCode::OK) {
-        return tl::make_unexpected(err);
-    }
-    bool owned = false;
-    for (auto& seg : client_segments) {
-        if (seg.id == segment_id) {
-            owned = true;
-            break;
+    auto generation = segment_access.BeginGracefulUnmount(segment_id, client_id,
+                                                          RegionMedia::MEMORY);
+    if (!generation) {
+        if (generation.error() == ErrorCode::SEGMENT_NOT_FOUND) {
+            return {};
         }
-    }
-    if (!owned) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    err = segment_access.PrepareGracefulUnmountSegment(segment_id);
-    if (err == ErrorCode::SEGMENT_NOT_FOUND) {
-        return {};
-    }
-    if (err != ErrorCode::OK) {
-        return tl::make_unexpected(err);
+        if (generation.error() == ErrorCode::INVALID_PARAMS) {
+            const auto regions =
+                segment_access.Catalog().ClientRegions(client_id);
+            const bool has_memory_region =
+                std::any_of(regions.begin(), regions.end(),
+                            [](const MountedRegion& mounted) {
+                                return IsMemoryRegionKind(mounted.kind);
+                            });
+            if (!has_memory_region) {
+                return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+            }
+        }
+        return tl::make_unexpected(generation.error());
     }
 
     auto expire_time = std::chrono::steady_clock::now() +
                        std::chrono::milliseconds(grace_period_ms);
-    graceful_unmount_scheduler_.Schedule({segment_id, client_id}, expire_time);
+    graceful_unmount_scheduler_.Schedule({segment_id, client_id, *generation},
+                                         expire_time);
     return {};
 }
 
@@ -3286,34 +3253,30 @@ auto MasterService::UnmountNoFSegment(const UUID& segment_id,
                << ", error=nof_pool_disabled";
     return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_MODE);
 #else
-    size_t metrics_dec_capacity = 0;  // to update the metrics
-
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    std::optional<RegionUnmountTxn> unmount_txn;
 
-    // 1. Prepare to unmount the segment by deleting its allocator
+    // 1. Prepare to unmount the segment by invalidating its lifetime
     {
-        ScopedNoFSegmentAccess segment_access =
-            nof_segment_manager_.getNoFSegmentAccess();
-        ErrorCode err = segment_access.PrepareUnmountSegment(
-            segment_id, metrics_dec_capacity);
-        if (err == ErrorCode::SEGMENT_NOT_FOUND) {
-            // Return OK because this is an idempotent operation
-            return {};
+        auto segment_access = segment_pool_.AcquireWriteAccess();
+        auto txn = segment_access.PrepareUnmount(segment_id, client_id,
+                                                 RegionMedia::NOF);
+        if (!txn) {
+            if (txn.error() == ErrorCode::SEGMENT_NOT_FOUND) {
+                // Return OK because this is an idempotent operation
+                return {};
+            }
+            return tl::make_unexpected(txn.error());
         }
-        if (err != ErrorCode::OK) {
-            return tl::make_unexpected(err);
-        }
-    }  // Release the segment mutex before long-running step 2 and avoid
-       // deadlocks
+        unmount_txn.emplace(std::move(*txn));
+    }  // Release the pool lock before long-running step 2 and avoid deadlocks
 
     // 2. Remove the metadata of the related objects
     ClearInvalidHandlesLocked();
 
     // 3. Commit the unmount operation
-    ScopedNoFSegmentAccess segment_access =
-        nof_segment_manager_.getNoFSegmentAccess();
-    auto err = segment_access.CommitUnmountSegment(segment_id, client_id,
-                                                   metrics_dec_capacity);
+    auto segment_access = segment_pool_.AcquireWriteAccess();
+    auto err = unmount_txn->Commit(segment_access);
     if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
     }
@@ -3476,21 +3439,24 @@ auto MasterService::GetAllKeys(const TenantId& tenant_id)
 
 auto MasterService::GetAllSegments()
     -> tl::expected<std::vector<std::string>, ErrorCode> {
-    ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
+    auto segment_access = segment_pool_.AcquireReadAccess();
     std::vector<std::string> all_segments;
-    auto err = segment_access.GetAllSegments(all_segments);
-    if (err != ErrorCode::OK) {
-        return tl::make_unexpected(err);
+    for (const auto& mounted : segment_access.Catalog().Regions()) {
+        if (IsMemoryRegionKind(mounted.kind) &&
+            mounted.status == SegmentStatus::OK) {
+            all_segments.push_back(mounted.segment.name);
+        }
     }
     return all_segments;
 }
 
 auto MasterService::GetAllNoFSegments()
     -> tl::expected<std::vector<NoFSegment>, ErrorCode> {
-    std::vector<MountedNoFSegmentSnapshot> mounted_segments;
-    nof_segment_manager_.GetMountedSegmentsSnapshot(mounted_segments);
+    auto mounted_segments =
+        segment_pool_.AcquireReadAccess().SnapshotNoFRegions();
 
     std::vector<NoFSegment> result;
+    result.reserve(mounted_segments.size());
     for (const auto& segment : mounted_segments) {
         result.push_back(segment.segment);
     }
@@ -3500,39 +3466,49 @@ auto MasterService::GetAllNoFSegments()
 
 auto MasterService::GetNoFSegmentsByName(const std::string& segment_name)
     -> tl::expected<std::vector<NoFSegmentOwnerInfo>, ErrorCode> {
-    return nof_segment_manager_.GetSegmentsByName(segment_name);
+    const auto owners =
+        segment_pool_.AcquireReadAccess().GetNoFRegionOwners(segment_name);
+    if (owners.empty()) {
+        return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
+    }
+    std::vector<NoFSegmentOwnerInfo> result;
+    result.reserve(owners.size());
+    for (const auto& owner : owners) {
+        result.emplace_back(owner.segment_id, owner.client_id);
+    }
+    return result;
 }
 
 auto MasterService::GetSegmentsDetail()
     -> tl::expected<std::vector<SegmentDetailInfo>, ErrorCode> {
-    ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
-
-    // Get full info of all segments (including Segment and client_id)
-    std::vector<std::pair<Segment, UUID>> all_segments;
-    auto err = segment_access.GetAllSegments(all_segments);
-    if (err != ErrorCode::OK) {
-        return tl::make_unexpected(err);
-    }
+    auto segment_access = segment_pool_.AcquireReadAccess();
 
     std::vector<SegmentDetailInfo> result;
-    result.reserve(all_segments.size());
-
-    for (const auto& [segment, client_id] : all_segments) {
+    for (const auto& mounted : segment_access.Catalog().Regions()) {
+        if (!IsMemoryRegionKind(mounted.kind)) {
+            continue;
+        }
+        const Segment& segment = mounted.segment;
         SegmentDetailInfo info;
         info.segment_name = segment.name;
         info.segment_id = segment.id;
-        info.client_id = client_id;
+        info.client_id = mounted.client_id;
         info.base_address = segment.base;
         info.size_bytes = segment.size;
         info.te_endpoint = segment.te_endpoint;
         info.protocol = segment.protocol;
 
         // Query segment status
-        segment_access.GetSegmentStatusByName(segment.name, info.status);
+        if (const auto* preferred =
+                segment_access.Catalog().FindPreferredByName(
+                    segment.name, RegionMedia::MEMORY)) {
+            info.status = preferred->status;
+        }
 
         // Query allocator used/capacity
         size_t used = 0, capacity = 0;
-        segment_access.QuerySegments(segment.name, used, capacity);
+        (void)segment_access.QueryMemorySegmentUsage(segment.name, used,
+                                                     capacity);
         info.allocator_used_bytes = used;
         info.allocator_capacity_bytes = capacity;
 
@@ -3544,9 +3520,9 @@ auto MasterService::GetSegmentsDetail()
 
 auto MasterService::QuerySegments(const std::string& segment)
     -> tl::expected<std::pair<size_t, size_t>, ErrorCode> {
-    ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
-    size_t used, capacity;
-    auto err = segment_access.QuerySegments(segment, used, capacity);
+    auto segment_access = segment_pool_.AcquireReadAccess();
+    size_t used = 0, capacity = 0;
+    auto err = segment_access.QueryMemorySegmentUsage(segment, used, capacity);
     if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
     }
@@ -3555,24 +3531,23 @@ auto MasterService::QuerySegments(const std::string& segment)
 
 auto MasterService::QuerySegmentStatus(const std::string& segment_name)
     -> tl::expected<SegmentStatus, ErrorCode> {
-    ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
-    SegmentStatus status = SegmentStatus::UNDEFINED;
-    auto err = segment_access.GetSegmentStatusByName(segment_name, status);
-    if (err != ErrorCode::OK) {
-        return tl::make_unexpected(err);
+    auto segment_access = segment_pool_.AcquireReadAccess();
+    const auto* mounted = segment_access.Catalog().FindPreferredByName(
+        segment_name, RegionMedia::MEMORY);
+    if (!mounted) {
+        return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
-    return status;
+    return mounted->status;
 }
 
 auto MasterService::QuerySegmentStatusById(const UUID& segment_id)
     -> tl::expected<SegmentStatus, ErrorCode> {
-    ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
-    SegmentStatus status = SegmentStatus::UNDEFINED;
-    auto err = segment_access.GetSegmentStatusById(segment_id, status);
-    if (err != ErrorCode::OK) {
-        return tl::make_unexpected(err);
+    auto segment_access = segment_pool_.AcquireReadAccess();
+    const auto* mounted = segment_access.Catalog().Find(segment_id);
+    if (!mounted || !IsMemoryRegionKind(mounted->kind)) {
+        return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
-    return status;
+    return mounted->status;
 }
 
 namespace {
@@ -4003,20 +3978,21 @@ tl::expected<void, ErrorCode> MasterService::SetSegmentStatus(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
 
-    auto segment_access = segment_manager_.getSegmentAccess();
+    auto segment_access = segment_pool_.AcquireWriteAccess();
     if (segment_access.IsDrainSourceFenced(segment_name)) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
 
-    SegmentStatus current = SegmentStatus::UNDEFINED;
-    auto err = segment_access.GetSegmentStatusByName(segment_name, current);
-    if (err != ErrorCode::OK) {
-        return tl::make_unexpected(err);
+    const auto* mounted = segment_access.Catalog().FindPreferredByName(
+        segment_name, RegionMedia::MEMORY);
+    if (!mounted) {
+        return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
-    if (current != SegmentStatus::OK && current != SegmentStatus::DRAINING) {
+    if (mounted->status != SegmentStatus::OK &&
+        mounted->status != SegmentStatus::DRAINING) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
-    err = segment_access.SetSegmentStatusByName(segment_name, status);
+    auto err = segment_access.SetSegmentStatusByName(segment_name, status);
     if (err != ErrorCode::OK) {
         return tl::make_unexpected(err);
     }
@@ -4280,7 +4256,8 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         // would make the replica report the stale endpoint and look readable
         // before the new endpoint remounts.
         const bool already_mounted =
-            segment_manager_.HasSegmentByEndpoint(seg.transport_endpoint);
+            segment_pool_.AcquireReadAccess().HasSegmentByEndpoint(
+                seg.transport_endpoint);
         OrphanedSegment orphan;
         orphan.info = seg;
         if (const auto* previous =
@@ -4614,7 +4591,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
     // backend connection string), a filtered discard would be silently
     // unrepaired, so the restore fails explicitly instead.
     if ((!repair_remove_keys.empty() || !repair_canonical_keys.empty()) &&
-        enable_oplog_ && !ordered_oplog_writer_) {
+        ha_journal_.IsEnabled() && !ha_journal_.IsActive()) {
         LOG(ERROR) << "RestoreFromStandbySnapshot: conflict discards need "
                       "durable repair but no OpLog writer is available; "
                       "failing the restore";
@@ -4622,7 +4599,7 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
     }
     if ((!repair_remove_keys.empty() || !repair_canonical_keys.empty()) &&
-        enable_oplog_ && ordered_oplog_writer_) {
+        ha_journal_.IsActive()) {
         std::vector<OpLogEntry> repair_entries;
         repair_entries.reserve(repair_remove_keys.size() +
                                repair_canonical_keys.size());
@@ -4651,41 +4628,68 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
         }
 
         const size_t total = repair_entries.size();
-        auto remaining = std::make_shared<std::atomic<size_t>>(total);
-        auto done = std::make_shared<std::promise<void>>();
-        std::future<void> durable_future = done->get_future();
-        auto on_durable = [remaining, done](const OpLogEntry&) {
-            if (remaining->fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                done->set_value();
+        struct RepairWaitState {
+            std::mutex mutex;
+            std::condition_variable cv;
+            size_t remaining{0};
+            bool failed{false};
+            ErrorCode error{ErrorCode::OK};
+        };
+        auto wait_state = std::make_shared<RepairWaitState>();
+        wait_state->remaining = total;
+        auto on_durable = [wait_state](const OpLogEntry&) {
+            std::lock_guard lock(wait_state->mutex);
+            if (wait_state->remaining > 0 && --wait_state->remaining == 0) {
+                wait_state->cv.notify_all();
             }
         };
 
         ErrorCode repair_err = ErrorCode::OK;
-        auto appended = AppendOpLogBatchWithDurableFinalize(
-            std::move(repair_entries), on_durable);
-        if (!appended) {
-            repair_err = appended.error();
+        uint64_t last_seq = 0;
+        auto reservation = ha_journal_.Reserve(total);
+        if (!reservation) {
+            repair_err = reservation.error();
+        } else {
+            auto committed = reservation->Commit(std::move(repair_entries),
+                                                 std::move(on_durable));
+            if (!committed) {
+                repair_err = committed.error();
+            } else {
+                last_seq = committed.value();
+            }
         }
         if (repair_err == ErrorCode::OK) {
-            // Wait on the writer's durability callback. 0 means no cap: a
-            // slow backend should not turn a recoverable delay into a
-            // promotion failure. A positive timeout still fail-closes, and
-            // a later durable completion is left in the log for the retry
-            // to observe rather than rolling it back locally.
-            std::future_status durable_status = std::future_status::ready;
+            // Unblock immediately if Stop() or a terminal writer error prevents
+            // durability from ever completing.
+            [[maybe_unused]] auto failure_watch =
+                ha_journal_.AwaitDurable(last_seq).thenValue(
+                    [wait_state](ErrorCode err) {
+                        if (err != ErrorCode::OK) {
+                            std::lock_guard lock(wait_state->mutex);
+                            wait_state->failed = true;
+                            wait_state->error = err;
+                            wait_state->cv.notify_all();
+                        }
+                    });
+            std::unique_lock lock(wait_state->mutex);
+            const auto done = [&wait_state] {
+                return wait_state->remaining == 0 || wait_state->failed;
+            };
             if (restore_repair_durable_timeout_ms_ == 0) {
-                durable_future.wait();
-            } else {
-                durable_status =
-                    durable_future.wait_for(std::chrono::milliseconds(
-                        restore_repair_durable_timeout_ms_));
-            }
-            if (durable_status != std::future_status::ready) {
+                wait_state->cv.wait(lock, done);
+            } else if (!wait_state->cv.wait_for(
+                           lock,
+                           std::chrono::milliseconds(
+                               restore_repair_durable_timeout_ms_),
+                           done)) {
                 LOG(ERROR) << "RestoreFromStandbySnapshot: repair batch not "
                               "durable within "
                            << restore_repair_durable_timeout_ms_
                            << "ms, failing the restore";
                 repair_err = ErrorCode::INTERNAL_ERROR;
+            }
+            if (repair_err == ErrorCode::OK && wait_state->failed) {
+                repair_err = wait_state->error;
             }
         }
         if (repair_err != ErrorCode::OK) {
@@ -4738,20 +4742,18 @@ tl::expected<void, ErrorCode> MasterService::RestoreFromStandbyStateCore(
 
 auto MasterService::QueryIp(const UUID& client_id)
     -> tl::expected<std::vector<std::string>, ErrorCode> {
-    ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
+    auto segment_access = segment_pool_.AcquireReadAccess();
     std::vector<Segment> segments;
-    ErrorCode err = segment_access.GetClientSegments(client_id, segments);
-    if (err != ErrorCode::OK) {
-        if (err == ErrorCode::SEGMENT_NOT_FOUND) {
-            VLOG(1) << "QueryIp: client_id=" << client_id
-                    << " not found or has no segments";
-            return tl::make_unexpected(ErrorCode::CLIENT_NOT_FOUND);
+    for (const auto& mounted :
+         segment_access.Catalog().ClientRegions(client_id)) {
+        if (IsMemoryRegionKind(mounted.kind)) {
+            segments.push_back(mounted.segment);
         }
-
-        LOG(ERROR) << "QueryIp: failed to get segments for client_id="
-                   << client_id << ", error=" << toString(err);
-
-        return tl::make_unexpected(err);
+    }
+    if (segments.empty()) {
+        VLOG(1) << "QueryIp: client_id=" << client_id
+                << " not found or has no segments";
+        return tl::make_unexpected(ErrorCode::CLIENT_NOT_FOUND);
     }
 
     std::unordered_set<std::string> unique_ips;
@@ -4930,7 +4932,7 @@ auto MasterService::BatchReplicaClear(
                             replica.mark_removed();
                         });
 
-                    tl::expected<OpLogEntry, ErrorCode> persist_result;
+                    tl::expected<uint64_t, ErrorCode> persist_result;
                     if (remaining.empty()) {
                         persist_result = AppendReservedOpLogWithDurableFinalize(
                             std::move(reservation.value()), OpType::REMOVE,
@@ -5268,6 +5270,62 @@ MasterService::BatchGetReplicaListForAdmin(const std::vector<std::string>& keys,
     return results;
 }
 
+tl::expected<std::vector<Replica>, ErrorCode>
+MasterService::AllocateMemoryReplicas(const ReplicaAllocationRequest& request,
+                                      PlacementDiagnostics* diagnostics) const {
+    switch (allocation_strategy_type_) {
+        case AllocationStrategyType::FREE_RATIO_FIRST:
+            return segment_pool_.AllocateReplicas(
+                request, FreeRatioFirstPlacementPolicy{}, diagnostics);
+        case AllocationStrategyType::CXL:
+            return segment_pool_.AllocateReplicas(
+                request,
+                PreferredOnlyPlacementPolicy(AllocationCandidateKind::CXL),
+                diagnostics);
+        case AllocationStrategyType::SSD_FREE_RATIO_FIRST:
+            return segment_pool_.AllocateReplicas(
+                request,
+                SsdFreeRatioFirstPlacementPolicy{
+                    LocalSSDMetricsView(local_ssd_manager_)},
+                diagnostics);
+        case AllocationStrategyType::LOCAL_FIRST:
+        case AllocationStrategyType::RANDOM:
+        default:
+            return segment_pool_.AllocateReplicas(
+                request, RandomPlacementPolicy{}, diagnostics);
+    }
+}
+
+tl::expected<Replica, ErrorCode> MasterService::AllocateInMemorySegment(
+    std::string_view segment_name, size_t size,
+    std::span<const std::string> preferred_hca_names) const {
+    if (allocation_strategy_type_ == AllocationStrategyType::CXL) {
+        return tl::make_unexpected(ErrorCode::NO_AVAILABLE_HANDLE);
+    }
+    return segment_pool_.AllocateInSegment(
+        segment_name, AllocationCandidateKind::NATIVE, size,
+        ReplicaType::MEMORY, preferred_hca_names);
+}
+
+#ifdef USE_NOF
+tl::expected<std::vector<Replica>, ErrorCode>
+MasterService::AllocateNoFReplicas(
+    const ReplicaAllocationRequest& request) const {
+    switch (allocation_strategy_type_) {
+        case AllocationStrategyType::FREE_RATIO_FIRST:
+            return segment_pool_.AllocateReplicas(
+                request, FreeRatioFirstPlacementPolicy{});
+        case AllocationStrategyType::LOCAL_FIRST:
+        case AllocationStrategyType::CXL:
+        case AllocationStrategyType::SSD_FREE_RATIO_FIRST:
+        case AllocationStrategyType::RANDOM:
+        default:
+            return segment_pool_.AllocateReplicas(request,
+                                                  RandomPlacementPolicy{});
+    }
+}
+#endif
+
 auto MasterService::AllocateReplicas(const std::string& key,
                                      uint64_t value_length,
                                      const ReplicateConfig& config,
@@ -5284,84 +5342,37 @@ auto MasterService::AllocateReplicas(const std::string& key,
     bool should_request_memory_eviction = false;
 
     if (config.replica_num > 0) {
-        std::vector<std::string> preferred_segments;
-        auto append_preferred_segment = [&preferred_segments](
-                                            const std::string& segment_name) {
-            if (!segment_name.empty() &&
-                std::find(preferred_segments.begin(), preferred_segments.end(),
-                          segment_name) == preferred_segments.end()) {
-                preferred_segments.push_back(segment_name);
-            }
-        };
+        auto resolved = ResolvePlacementRequest(config);
+        if (!resolved) {
+            return tl::make_unexpected(resolved.error());
+        }
+        ReplicaAllocationRequest request;
+        request.replicas.size = value_length;
+        request.replicas.count = config.replica_num;
+        request.replicas.type = ReplicaType::MEMORY;
+        request.replicas.candidate_kind = AllocationCandidateKind::NATIVE;
         if (!config.preferred_segment.empty()) {
-            append_preferred_segment(config.preferred_segment);
+            request.placement.preferred_segment_name = config.preferred_segment;
         } else {
-            for (const auto& preferred_segment : config.preferred_segments) {
-                append_preferred_segment(preferred_segment);
-            }
+            request.placement.preferred_segment_names =
+                config.preferred_segments;
         }
-        AllocatorManager allocator_snapshot;
-        {
-            ScopedAllocatorAccess allocator_access =
-                segment_manager_.getAllocatorAccess();
-            if (!writer_host_id.empty() && !config.fabric_domain &&
-                !config.requester_placement && !config.requester_self_id) {
-                auto host_ordered_segments =
-                    allocator_access.GetHostOrderedSegments(writer_host_id,
-                                                            key);
-                if (!host_ordered_segments.empty()) {
-                    // Keep the vector's preference order while avoiding a
-                    // growing linear search for every host-ordered name.
-                    const size_t max_size = preferred_segments.size() +
-                                            host_ordered_segments.size();
-                    // Reserve before taking views so appends cannot move the
-                    // existing preference strings, including SSO strings.
-                    preferred_segments.reserve(max_size);
-                    std::unordered_set<std::string_view> seen;
-                    seen.reserve(max_size);
-                    seen.insert(preferred_segments.begin(),
-                                preferred_segments.end());
-                    for (const auto& segment_name : host_ordered_segments) {
-                        if (!segment_name.empty() &&
-                            seen.insert(std::string_view{segment_name})
-                                .second) {
-                            preferred_segments.push_back(segment_name);
-                        }
-                    }
-                    VLOG(1) << "key=" << key
-                            << ", writer_host_id=" << writer_host_id
-                            << ", local_first_preferred_segments="
-                            << host_ordered_segments.size();
-                }
-            }
-            allocator_snapshot = allocator_access.SnapshotAllocatorManager();
+        if (StoreHcaAffinityEnabled() && config.preferred_hca_names) {
+            request.placement.preferred_hca_names = *config.preferred_hca_names;
+        }
+        request.placement.fabric_domain = resolved->fabric_domain;
+        request.placement.requester = std::move(resolved->requester);
+        if (!writer_host_id.empty() && !config.fabric_domain &&
+            !config.requester_placement && !config.requester_self_id) {
+            request.host_affinity.writer_host_id = writer_host_id;
+            request.host_affinity.object_key = key;
         }
 
-        if (StoreHcaAffinityEnabled()) {
-            allocator_snapshot.SetHcaAffinity(
-                config.preferred_hca_names.value_or(
-                    std::vector<std::string>{}));
-        }
-        auto allocation_result = allocation_strategy_->AllocateForRequest(
-            allocator_snapshot, value_length, config, preferred_segments);
-
-        // Only failed or short allocations need this eviction hint. Count on
-        // the retained snapshot after releasing the segment read lock, within
-        // the same fabric scope AllocateForRequest used, so an unsatisfiable
-        // domain does not trigger eviction in healthy foreign fabrics.
-        if ((!allocation_result &&
-             allocation_result.error() != ErrorCode::INVALID_PARAMS) ||
-            (allocation_result &&
-             allocation_result->size() != config.replica_num)) {
-            const auto resolved = AllocationStrategy::ResolvePlacement(config);
-            const auto eligible = allocator_snapshot.FilterForFabric(
-                resolved ? resolved->fabric_domain : std::string{});
-            // Eviction cannot help a value larger than every serving
-            // segment either.
-            should_request_memory_eviction =
-                eligible.hasEnoughServingNames(config.replica_num) &&
-                eligible.hasServingCapacityFor(value_length);
-        }
+        PlacementDiagnostics diagnostics;
+        auto allocation_result = AllocateMemoryReplicas(request, &diagnostics);
+        should_request_memory_eviction =
+            diagnostics.has_sufficient_active_entry_count &&
+            diagnostics.has_serving_capacity_for_size;
 
         if (!allocation_result.has_value()) {
             VLOG(1) << "Failed to allocate replicas for key=" << key
@@ -5387,18 +5398,16 @@ auto MasterService::AllocateReplicas(const std::string& key,
     }
 
 #ifdef USE_NOF
-    if (config.nof_replica_num > 0 &&
-        nof_segment_manager_.getMountedSegmentCount() > 0) {
-        ScopedAllocatorAccess allocator_access =
-            nof_segment_manager_.getAllocatorAccess();
-        const auto& allocator_manager = allocator_access.getAllocatorManager();
-
-        std::vector<std::string> preferred_segments =
+    if (config.nof_replica_num > 0 && segment_pool_.HasNoFRegions()) {
+        ReplicaAllocationRequest nof_request;
+        nof_request.replicas.size = value_length;
+        nof_request.replicas.count = config.nof_replica_num;
+        nof_request.replicas.type = ReplicaType::NOF_SSD;
+        nof_request.replicas.candidate_kind = AllocationCandidateKind::NOF;
+        nof_request.placement.preferred_segment_names =
             config.preferred_nof_segments;
 
-        auto allocation_result = allocation_strategy_->Allocate(
-            allocator_manager, value_length, config.nof_replica_num,
-            preferred_segments, std::set<std::string>(), ReplicaType::NOF_SSD);
+        auto allocation_result = AllocateNoFReplicas(nof_request);
 
         if (!allocation_result.has_value()) {
             VLOG(1) << "Failed to allocate nof replicas for key=" << key
@@ -5521,7 +5530,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
     }
 
     if (allocated_memory_replicas > 0 &&
-        segment_manager_.GetMemoryUsage().used_ratio() >
+        segment_pool_.GetMemoryUsage().used_ratio() >
             eviction_high_watermark_ratio_) {
         memory_eviction_->coordinator.NotifyMemoryHighWatermark();
     }
@@ -5889,7 +5898,7 @@ auto MasterService::PutStart(const UUID& client_id, const std::string& key,
                     return tl::make_unexpected(ErrorCode::REPLICA_IS_NOT_READY);
                 return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
             }
-            if (enable_oplog_ && ordered_oplog_writer_) {
+            if (ha_journal_.IsActive()) {
                 auto err = PersistRemoveForHA("PutStart(stale cleanup REMOVE)",
                                               object_id.tenant_id, key);
                 if (!err) {
@@ -6082,7 +6091,7 @@ tl::expected<void, ErrorCode> MasterService::ReattachColdWrite(
         return {};
     Replica recovered(owner, token.size, cold_write_endpoints_.at(owner),
                       ReplicaStatus::COMPLETE, owner_guard->Session());
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         std::vector<Replica::Descriptor> post;
         for (const auto& replica : metadata.GetAllReplicas())
             if (!replica.is_local_disk_replica() && replica.is_completed())
@@ -6302,7 +6311,7 @@ auto MasterService::PutEnd(const UUID& client_id, const ObjectMeta& object_meta,
     // TODO: add inc_nof_cache_nums() (ranhaojia)
     metadata.GrantReadLease(std::chrono::milliseconds::zero());
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         std::string payload = SerializeMetadataForOpLog(metadata);
         auto result = AppendOpLogVisibleBeforeDurable(
             OpType::PUT_END, object_id.tenant_id.value(), key, payload);
@@ -6381,7 +6390,7 @@ auto MasterService::AddReplicaForRetainedClient(const UUID& client_id,
     const bool replacing_existing =
         metadata.HasReplica(&Replica::fn_is_local_disk_replica);
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         std::vector<Replica::Descriptor> post;
         for (const auto& existing : metadata.GetAllReplicas()) {
             if (existing.status() != ReplicaStatus::COMPLETE) continue;
@@ -6506,7 +6515,7 @@ auto MasterService::PutRevoke(const UUID& client_id, const std::string& key,
         return r.type() == replica_type;
     };
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         // DISK here is an unwritten file reservation. Once the OpLog update
         // has been queued, remove it under the key lock so a subsequent
         // PutEnd(MEMORY) and Remove see no outstanding DISK replica.
@@ -6623,7 +6632,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
     }
 
     const auto object_id = MakeObjectIdentityForRequest(key, tenant_id);
-    auto placement = AllocationStrategy::ResolvePlacement(config);
+    auto placement = ResolvePlacementRequest(config);
     if (!placement) return tl::make_unexpected(placement.error());
     auto plan = PrepareWriteStart(client_id, key, object_id.tenant_id,
                                   slice_length, config, "upsert_start");
@@ -6777,11 +6786,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                 // or modifying metadata; callers can explicitly replace
                 // instead.
                 if (metadata.TotalLength() == slice_length) {
-                    AllocatorManager snapshot;
-                    {
-                        auto access = segment_manager_.getAllocatorAccess();
-                        snapshot = access.SnapshotAllocatorManager();
-                    }
+                    auto access = segment_pool_.AcquireReadAccess();
                     if (metadata.HasReplica([&](const Replica& replica) {
                             if (!replica.is_completed() ||
                                 !replica.is_memory_replica())
@@ -6789,7 +6794,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                             for (const auto& name :
                                  replica.get_segment_names()) {
                                 if (name &&
-                                    !snapshot.IsFabricEligible(
+                                    !access.IsFabricEligible(
                                         *name, placement->fabric_domain))
                                     return true;
                             }
@@ -7237,7 +7242,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
         return false;
     }
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         auto remaining =
             BuildRemainingReplicaDescriptors(metadata, target_pred);
         auto reservation = ReserveBatchOpLogSlot();
@@ -7250,7 +7255,7 @@ auto MasterService::EvictDiskReplicaImpl(const UUID& client_id,
             replica.mark_removed();
         });
 
-        tl::expected<OpLogEntry, ErrorCode> persist_result;
+        tl::expected<uint64_t, ErrorCode> persist_result;
         if (remaining.empty()) {
             persist_result = AppendReservedOpLogWithDurableFinalize(
                 std::move(reservation.value()), OpType::REMOVE,
@@ -7345,15 +7350,14 @@ tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(
     }
     std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
     if (!dynamic_copy) {
-        ScopedSegmentAccess segment_access =
-            segment_manager_.getSegmentAccess();
+        auto segment_access = segment_pool_.AcquireReadAccess();
         for (const auto& tgt_segment : tgt_segments) {
-            if (!segment_access.ExistsSegmentName(tgt_segment)) {
+            if (!segment_access.ExistsMemorySegmentName(tgt_segment)) {
                 LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
                            << ", error=target_segment_not_found";
                 return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
             }
-            if (!segment_access.IsSegmentAllocatable(tgt_segment)) {
+            if (!segment_access.IsMemorySegmentAllocatable(tgt_segment)) {
                 LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
                            << ", error=target_segment_not_allocatable";
                 return tl::make_unexpected(
@@ -7399,15 +7403,14 @@ tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(
         return tl::make_unexpected(ErrorCode::OBJECT_ALREADY_EXISTS);
     }
     if (dynamic_copy) {
-        ScopedSegmentAccess segment_access =
-            segment_manager_.getSegmentAccess();
+        auto segment_access = segment_pool_.AcquireReadAccess();
         for (const auto& tgt_segment : tgt_segments) {
-            if (!segment_access.ExistsSegmentName(tgt_segment)) {
+            if (!segment_access.ExistsMemorySegmentName(tgt_segment)) {
                 LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
                            << ", error=target_segment_not_found";
                 return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
             }
-            if (!segment_access.IsSegmentAllocatable(tgt_segment)) {
+            if (!segment_access.IsMemorySegmentAllocatable(tgt_segment)) {
                 LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
                            << ", error=target_segment_not_allocatable";
                 return tl::make_unexpected(
@@ -7447,25 +7450,19 @@ tl::expected<CopyStartResponse, ErrorCode> MasterService::CopyStart(
     // locked, so terminal cleanup cannot pass this operation before its
     // metadata changes become visible.
     serving_guard.reset();
-    AllocatorManager allocator_snapshot;
-    {
-        ScopedAllocatorAccess allocator_access =
-            segment_manager_.getAllocatorAccess();
-        allocator_snapshot =
-            allocator_access.SnapshotAllocatorManager(src_segment);
-    }
 
     for (const auto& tgt_segment : tgt_segments) {
         if (metadata.GetReplicaBySegmentName(tgt_segment) != nullptr) {
             // Skip used segments.
             continue;
         }
-        if (!allocator_snapshot.CanCopyWithinFabric(src_segment, tgt_segment)) {
+        if (!segment_pool_.AcquireReadAccess().CanCopyWithinFabric(
+                src_segment, tgt_segment)) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
 
-        auto replica = allocation_strategy_->AllocateFrom(
-            allocator_snapshot, metadata.TotalLength(), tgt_segment);
+        auto replica =
+            AllocateInMemorySegment(tgt_segment, metadata.TotalLength());
         if (!replica.has_value()) {
             LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
                        << ", failed to allocate replica";
@@ -7611,7 +7608,7 @@ tl::expected<void, ErrorCode> MasterService::CopyEnd(
         }
     }
 
-    std::optional<OrderedOpLogWriter::Reservation> batch_reservation;
+    std::optional<HaJournal::Reservation> batch_reservation;
     if (enable_ha_ && enable_oplog_) {
         auto reservation = ReserveBatchOpLogSlot();
         if (!reservation) {
@@ -7641,7 +7638,7 @@ tl::expected<void, ErrorCode> MasterService::CopyEnd(
     dynamic_replication_.ClearPendingLocked(accessor.GetTenantId(), key,
                                             accessor.GetState());
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         std::vector<Replica::Descriptor> post;
         metadata.VisitReplicas(&Replica::fn_is_completed,
                                [&post](const Replica& replica) {
@@ -7760,14 +7757,13 @@ tl::expected<MoveStartResponse, ErrorCode> MasterService::MoveStart(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     {
-        ScopedSegmentAccess segment_access =
-            segment_manager_.getSegmentAccess();
-        if (!segment_access.ExistsSegmentName(tgt_segment)) {
+        auto segment_access = segment_pool_.AcquireReadAccess();
+        if (!segment_access.ExistsMemorySegmentName(tgt_segment)) {
             LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
                        << ", error=target_segment_not_found";
             return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
         }
-        if (!segment_access.IsSegmentAllocatable(tgt_segment)) {
+        if (!segment_access.IsMemorySegmentAllocatable(tgt_segment)) {
             LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
                        << ", error=target_segment_not_allocatable";
             return tl::make_unexpected(
@@ -7814,13 +7810,10 @@ tl::expected<MoveStartResponse, ErrorCode> MasterService::MoveStart(
     // be nested under the source executor's guard. The key's lock keeps
     // terminal cleanup ordered after this already-admitted MoveStart.
     serving_guard.reset();
-    AllocatorManager allocator_snapshot;
-    {
-        auto access = segment_manager_.getAllocatorAccess();
-        allocator_snapshot = access.SnapshotAllocatorManager(src_segment);
-    }
-    if (!allocator_snapshot.CanCopyWithinFabric(src_segment, tgt_segment))
+    if (!segment_pool_.AcquireReadAccess().CanCopyWithinFabric(src_segment,
+                                                               tgt_segment)) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
     const bool needs_target = target == nullptr;
     if (auto grown = accessor.Grow(
             needs_target ? static_cast<uint64_t>(metadata.TotalLength()) : 0);
@@ -7828,8 +7821,8 @@ tl::expected<MoveStartResponse, ErrorCode> MasterService::MoveStart(
         return tl::make_unexpected(grown.error());
     }
     if (needs_target) {
-        auto replica = allocation_strategy_->AllocateFrom(
-            allocator_snapshot, metadata.TotalLength(), tgt_segment);
+        auto replica =
+            AllocateInMemorySegment(tgt_segment, metadata.TotalLength());
         if (!replica.has_value()) {
             LOG(ERROR) << "key=" << key << ", tgt_segment=" << tgt_segment
                        << ", failed to allocate replica";
@@ -7982,7 +7975,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
         }
     }
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (ha_journal_.IsActive()) {
         // Build post-mutation descriptors:
         //   - existing COMPLETE replicas, except the source (about to be
         //   popped)
@@ -8001,7 +7994,7 @@ tl::expected<void, ErrorCode> MasterService::MoveEnd(
             }
         }
 
-        tl::expected<OpLogEntry, ErrorCode> persist_result;
+        tl::expected<uint64_t, ErrorCode> persist_result;
         auto reservation = ReserveBatchOpLogSlot();
         if (!reservation) {
             return tl::make_unexpected(reservation.error());
@@ -8252,7 +8245,12 @@ MasterService::RemoveResult MasterService::RemoveTenantObjects(
             metadata.TotalLength() *
             metadata.CountReplicas(&Replica::fn_is_memory_replica);
         if (enable_ha_ && enable_oplog_) {
-            if (!MarkRemovedAndPersist(tenant_id, candidate.key, metadata)) {
+            auto persisted =
+                MarkRemovedAndPersist(tenant_id, candidate.key, metadata);
+            if (!persisted) {
+                if (result.first_persist_error == ErrorCode::OK) {
+                    result.first_persist_error = persisted.error();
+                }
                 result.skipped_object = true;
                 continue;
             }
@@ -8263,6 +8261,26 @@ MasterService::RemoveResult MasterService::RemoveTenantObjects(
         result.removed_count++;
     }
     return result;
+}
+
+auto MasterService::RemoveByPrefixes(const std::vector<std::string>& prefixes,
+                                     const TenantId& tenant_id, bool force)
+    -> tl::expected<long, ErrorCode> {
+    assert(tenant_id.IsValid());
+    if (prefixes.empty()) return 0L;
+    const auto matcher = PrefixMatcher::Create(prefixes);
+    if (!matcher) return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    std::shared_lock<std::shared_mutex> shared_lock(master_state_mutex_);
+    const auto result = RemoveTenantObjects(
+        ResolveRequestTenantId(tenant_id), force,
+        std::chrono::system_clock::now(),
+        [&matcher](const std::string& key) { return matcher->Matches(key); });
+    if (result.first_persist_error != ErrorCode::OK) {
+        return tl::make_unexpected(result.first_persist_error);
+    }
+    VLOG(1) << "action=remove_by_prefixes, prefix_count=" << prefixes.size()
+            << ", removed_count=" << result.removed_count;
+    return result.removed_count;
 }
 
 auto MasterService::RemoveByRegex(const std::string& regex_pattern,
@@ -8288,6 +8306,8 @@ auto MasterService::RemoveByRegex(const std::string& regex_pattern,
 
     VLOG(1) << "action=remove_by_regex, pattern=" << regex_pattern
             << ", removed_count=" << result.removed_count;
+    // Preserve the regex API's partial-success count for existing callers.
+    // RemoveByPrefixes exposes the first OpLog error so its callers can retry.
     return result.removed_count;
 }
 
@@ -9427,7 +9447,8 @@ tl::expected<uint64_t, ErrorCode> MasterService::PushOffloadingQueue(
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     const auto client_id =
-        segment_manager_.getAllocatorAccess().GetOwnerClientId(segment_name);
+        segment_pool_.AcquireReadAccess().Catalog().FindOwnerClientId(
+            segment_name, RegionMedia::MEMORY);
     if (!client_id) {
         return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
@@ -9438,8 +9459,9 @@ tl::expected<uint64_t, ErrorCode> MasterService::PushOffloadingQueue(
     }
     tl::expected<uint64_t, ErrorCode> queued;
     {
-        auto allocator_access = segment_manager_.getAllocatorAccess();
-        if (allocator_access.GetOwnerClientId(segment_name) != client_id ||
+        auto read_access = segment_pool_.AcquireReadAccess();
+        if (read_access.Catalog().FindOwnerClientId(
+                segment_name, RegionMedia::MEMORY) != client_id ||
             !TryGetReadableReplicaDescriptor(replica, source_descriptor)) {
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
@@ -9760,8 +9782,7 @@ MasterService::SubmitReplicaActionProposalLocked(
 
     std::optional<DynamicReplicationController::Plan> plan;
     {
-        ScopedSegmentAccess segment_access =
-            segment_manager_.getSegmentAccess();
+        auto segment_access = segment_pool_.AcquireReadAccess();
         plan = dynamic_replication_.SelectPlan(
             segment_access, accessor.View(),
             [this](const Replica& replica) {
@@ -9806,14 +9827,13 @@ tl::expected<UUID, ErrorCode> MasterService::SubmitDynamicReplicaCopyTask(
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     const UUID& source_client = source_session->ClientId();
-    ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
-    UUID current_source_client;
-    ErrorCode error = segment_access.GetClientIdBySegmentName(
-        plan.source_segment, current_source_client);
-    if (error != ErrorCode::OK) {
-        return tl::make_unexpected(error);
+    auto segment_access = segment_pool_.AcquireReadAccess();
+    auto current_source_client = segment_access.Catalog().FindOwnerClientId(
+        plan.source_segment, RegionMedia::MEMORY);
+    if (!current_source_client) {
+        return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
-    if (current_source_client != source_client) {
+    if (*current_source_client != source_client) {
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     return task_manager_.get_write_access()
@@ -9851,7 +9871,7 @@ PromotionQueueResult MasterService::TryPushPromotionQueue(
     // Watermark gate: don't promote if DRAM is already under eviction
     // pressure. The check is best-effort (state can change between this
     // sample and the actual allocation in PromotionAllocStart).
-    const double used_ratio = segment_manager_.GetMemoryUsage().used_ratio();
+    const double used_ratio = segment_pool_.GetMemoryUsage().used_ratio();
     if (used_ratio >= eviction_high_watermark_ratio_) {
         MasterMetricManager::instance().inc_promotion_rejected_watermark();
         if (record_candidate && !force) {
@@ -10156,14 +10176,8 @@ auto MasterService::PromotionAllocStart(
         return tl::make_unexpected(grown.error());
     }
 
-    // Allocate a single MEMORY replica via the existing strategy, biased to
+    // Allocate a single MEMORY replica via SegmentPool, biased to
     // the holder's mem segment when possible.
-    ReplicateConfig config;
-    config.replica_num = 1;
-    if (!preferred_segments.empty()) {
-        config.preferred_segments = preferred_segments;
-    }
-
     std::vector<Replica> staged_replicas;
     // Allocation is guarded by the selected memory Segment owner. Release the
     // holder guard first so a co-located holder cannot self-deadlock and two
@@ -10171,14 +10185,15 @@ auto MasterService::PromotionAllocStart(
     // already admitted and its key stays locked until the staged
     // replica and task state are committed or rolled back.
     serving_guard.reset();
-    AllocatorManager allocator_snapshot;
-    {
-        ScopedAllocatorAccess allocator_access =
-            segment_manager_.getAllocatorAccess();
-        allocator_snapshot = allocator_access.SnapshotAllocatorManager();
+    ReplicaAllocationRequest request;
+    request.replicas.size = size;
+    request.replicas.count = 1;
+    request.replicas.type = ReplicaType::MEMORY;
+    request.replicas.candidate_kind = AllocationCandidateKind::NATIVE;
+    if (!preferred_segments.empty()) {
+        request.placement.preferred_segment_names = preferred_segments;
     }
-    auto allocation_result = allocation_strategy_->AllocateForRequest(
-        allocator_snapshot, size, config, preferred_segments);
+    auto allocation_result = AllocateMemoryReplicas(request);
     if (!allocation_result) {
         return tl::make_unexpected(allocation_result.error());
     }
@@ -10255,7 +10270,7 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
     Replica* staged = metadata.GetReplicaByID(promotion_task->alloc_id);
     if (staged != nullptr && staged->is_memory_replica() &&
         staged->is_processing()) {
-        std::optional<OrderedOpLogWriter::Reservation> batch_reservation;
+        std::optional<HaJournal::Reservation> batch_reservation;
         if (enable_ha_ && enable_oplog_) {
             auto reservation = ReserveBatchOpLogSlot();
             if (!reservation) {
@@ -10265,7 +10280,7 @@ auto MasterService::NotifyPromotionSuccess(const UUID& client_id,
         }
         staged->mark_complete();
         committed = true;
-        if (enable_oplog_ && ordered_oplog_writer_) {
+        if (ha_journal_.IsActive()) {
             std::vector<Replica::Descriptor> post;
             metadata.VisitReplicas(&Replica::fn_is_completed,
                                    [&post](const Replica& replica) {
@@ -10456,7 +10471,7 @@ void MasterService::EvictionThreadFunc() {
         }
 
         const auto now = std::chrono::system_clock::now();
-        double used_ratio = segment_manager_.GetMemoryUsage().used_ratio();
+        double used_ratio = segment_pool_.GetMemoryUsage().used_ratio();
         bool mem_freed = false;
         if (offload_async_) {
             // Async offload-on-evict: judged on usage less what is in flight
@@ -10481,7 +10496,7 @@ void MasterService::EvictionThreadFunc() {
             mem_freed = BatchEvict(evict_ratio_target, evict_ratio_lowerbound)
                             .freed_memory;
             const bool above_hwm_after =
-                segment_manager_.GetMemoryUsage().used_ratio() >
+                segment_pool_.GetMemoryUsage().used_ratio() >
                 eviction_high_watermark_ratio_;
             coordinator.RecordMemoryRound(
                 mem_freed,
@@ -10504,8 +10519,7 @@ void MasterService::EvictionThreadFunc() {
 
 #ifdef USE_NOF
         if (std::chrono::steady_clock::now() >= next_nof_eviction_time) {
-            double nof_used_ratio =
-                nof_segment_manager_.GetUsage().used_ratio();
+            double nof_used_ratio = segment_pool_.GetNoFUsage().used_ratio();
             if (nof_used_ratio > nof_eviction_high_watermark_ratio_ ||
                 (need_nof_eviction_ && nof_eviction_ratio_ > 0.0)) {
                 double nof_evict_ratio_target = std::max(
@@ -10547,7 +10561,7 @@ void MasterService::EvictionThreadFunc() {
         }
 
         const bool keep_draining =
-            mem_freed && segment_manager_.GetMemoryUsage().used_ratio() >
+            mem_freed && segment_pool_.GetMemoryUsage().used_ratio() >
                              eviction_high_watermark_ratio_;
         coordinator.WaitForNextCycle(keep_draining);
     }
@@ -10602,8 +10616,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
                 metadata, &Replica::fn_is_processing);
             const bool would_invalidate = post_descriptors.empty();
 
-            if (had_complete_replica && enable_oplog_ &&
-                ordered_oplog_writer_) {
+            if (had_complete_replica && ha_journal_.IsActive()) {
                 // The discard is applied once it is durable.
                 auto persist_result = AppendOpLogWithDurableFinalize(
                     would_invalidate ? OpType::REMOVE : OpType::PUT_END,
@@ -10673,7 +10686,7 @@ uint64_t MasterService::DiscardExpiredProcessingReplicas(
             BuildRemainingReplicaDescriptors(metadata, target_pred);
         const bool would_invalidate = post_descriptors.empty();
 
-        if (had_complete_replica && enable_oplog_ && ordered_oplog_writer_) {
+        if (had_complete_replica && ha_journal_.IsActive()) {
             // The discard is applied once it is durable.
             task->durable_cleanup_pending = true;
             auto persist_result = AppendOpLogWithDurableFinalize(
@@ -11143,7 +11156,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
 
         // HA strong consistency: persist BEFORE erasing NoF replicas.
         // Skip the key on persist failure.
-        if (enable_oplog_ && ordered_oplog_writer_) {
+        if (ha_journal_.IsActive()) {
             auto remaining = BuildRemainingReplicaDescriptors(
                 metadata, is_evictable_nof_replica);
             auto reservation = ReserveBatchOpLogSlot();
@@ -11162,7 +11175,7 @@ void MasterService::NoFBatchEvict(double evict_ratio_target,
                                        replica.mark_removed();
                                    });
             const size_t removed_count = removed_ids.size();
-            tl::expected<OpLogEntry, ErrorCode> persist_result;
+            tl::expected<uint64_t, ErrorCode> persist_result;
             if (remaining.empty()) {
                 persist_result = AppendReservedOpLogWithDurableFinalize(
                     std::move(reservation.value()), OpType::REMOVE,
@@ -11256,37 +11269,37 @@ bool MasterService::ProbeNoFSegment(const std::string& te_endpoint,
 bool MasterService::TryUnmountNoFSegmentByHeartbeat(
     const MountedNoFSegmentSnapshot& snapshot,
     const std::string& error_reason) {
-    size_t metrics_dec_capacity = 0;
     std::shared_lock<std::shared_mutex> snapshot_lock(master_state_mutex_);
+    std::optional<RegionUnmountTxn> unmount_txn;
     {
-        auto nof_segment_access = nof_segment_manager_.getNoFSegmentAccess();
-        ErrorCode err = nof_segment_access.PrepareUnmountSegment(
-            snapshot.segment_id, metrics_dec_capacity);
-        if (err == ErrorCode::SEGMENT_NOT_FOUND ||
-            err == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
-            std::lock_guard<std::mutex> lock(nof_heartbeat_mutex_);
-            nof_heartbeat_states_.erase(snapshot.segment_id);
-            VLOG(1) << "segment_id=" << snapshot.segment_id
-                    << ", action=skip_nof_heartbeat_unmount"
-                    << ", reason=" << toString(err);
-            return false;
-        }
-        if (err != ErrorCode::OK) {
+        auto nof_segment_access = segment_pool_.AcquireWriteAccess();
+        auto txn = nof_segment_access.PrepareUnmount(
+            snapshot.segment_id, snapshot.client_id, RegionMedia::NOF);
+        if (!txn) {
+            if (txn.error() == ErrorCode::SEGMENT_NOT_FOUND ||
+                txn.error() == ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
+                std::lock_guard<std::mutex> lock(nof_heartbeat_mutex_);
+                nof_heartbeat_states_.erase(snapshot.segment_id);
+                VLOG(1) << "segment_id=" << snapshot.segment_id
+                        << ", action=skip_nof_heartbeat_unmount"
+                        << ", reason=" << toString(txn.error());
+                return false;
+            }
             LOG(ERROR) << "segment_id=" << snapshot.segment_id
                        << ", segment_name=" << snapshot.segment.name
                        << ", error=prepare_unmount_nof_segment_by_"
                           "heartbeat_failed"
-                       << ", reason=" << err;
+                       << ", reason=" << txn.error();
             return false;
         }
+        unmount_txn.emplace(std::move(*txn));
     }
 
     ClearInvalidHandlesLocked();
 
     {
-        auto nof_segment_access = nof_segment_manager_.getNoFSegmentAccess();
-        ErrorCode err = nof_segment_access.CommitUnmountSegment(
-            snapshot.segment_id, snapshot.client_id, metrics_dec_capacity);
+        auto nof_segment_access = segment_pool_.AcquireWriteAccess();
+        ErrorCode err = unmount_txn->Commit(nof_segment_access);
         if (err != ErrorCode::OK && err != ErrorCode::SEGMENT_NOT_FOUND) {
             LOG(ERROR) << "segment_id=" << snapshot.segment_id
                        << ", segment_name=" << snapshot.segment.name
@@ -11324,8 +11337,8 @@ void MasterService::NofHeartbeatThreadFunc() {
         }
 
         auto now = std::chrono::steady_clock::now();
-        std::vector<MountedNoFSegmentSnapshot> mounted_segments;
-        nof_segment_manager_.GetMountedSegmentsSnapshot(mounted_segments);
+        auto mounted_segments =
+            segment_pool_.AcquireReadAccess().SnapshotNoFRegions();
 
         std::vector<MountedNoFSegmentSnapshot> ok_segments;
         ok_segments.reserve(mounted_segments.size());
@@ -11482,14 +11495,13 @@ MasterService::ValidateDynamicReplicaPendingForCopyStart(
         return valid;
     }
     // The pending task names this source segment; only its owner may copy.
-    ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
-    UUID source_client;
-    auto err =
-        segment_access.GetClientIdBySegmentName(source_segment, source_client);
-    if (err != ErrorCode::OK) {
-        return tl::make_unexpected(err);
+    auto segment_access = segment_pool_.AcquireReadAccess();
+    auto source_client = segment_access.Catalog().FindOwnerClientId(
+        source_segment, RegionMedia::MEMORY);
+    if (!source_client) {
+        return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
     }
-    if (source_client != client_id) {
+    if (*source_client != client_id) {
         return tl::make_unexpected(ErrorCode::ILLEGAL_CLIENT);
     }
     return {};
@@ -11520,15 +11532,14 @@ tl::expected<UUID, ErrorCode> MasterService::CreateCopyTask(
         }
 
         const auto& metadata = accessor.Get();
-        ScopedSegmentAccess segment_accessor =
-            segment_manager_.getSegmentAccess();
+        auto segment_accessor = segment_pool_.AcquireReadAccess();
         for (const auto& target : targets) {
-            if (!segment_accessor.ExistsSegmentName(target)) {
+            if (!segment_accessor.ExistsMemorySegmentName(target)) {
                 LOG(ERROR) << "key=" << key << ", target_segment=" << target
                            << ", error=target_segment_not_mounted";
                 return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
             }
-            if (!segment_accessor.IsSegmentAllocatable(target)) {
+            if (!segment_accessor.IsMemorySegmentAllocatable(target)) {
                 LOG(ERROR) << "key=" << key << ", target_segment=" << target
                            << ", error=target_segment_not_allocatable";
                 return tl::make_unexpected(
@@ -11545,13 +11556,13 @@ tl::expected<UUID, ErrorCode> MasterService::CreateCopyTask(
                     if (!segment_name) {
                         continue;
                     }
-                    UUID owner;
-                    if (segment_accessor.GetClientIdBySegmentName(
-                            *segment_name, owner) == ErrorCode::OK) {
+                    auto owner = segment_accessor.Catalog().FindOwnerClientId(
+                        *segment_name, RegionMedia::MEMORY);
+                    if (owner) {
                         const auto source_session = replica.getClientSession();
                         if (source_session) {
                             serving_sources.emplace_back(
-                                *segment_name, owner,
+                                *segment_name, *owner,
                                 std::move(source_session));
                         }
                     }
@@ -11579,11 +11590,10 @@ tl::expected<UUID, ErrorCode> MasterService::CreateCopyTask(
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     const auto& metadata = submission_metadata.Get();
-    ScopedSegmentAccess submission_access = segment_manager_.getSegmentAccess();
-    UUID current_source_client;
-    if (submission_access.GetClientIdBySegmentName(
-            selected_source_segment, current_source_client) != ErrorCode::OK ||
-        current_source_client != select_client ||
+    auto submission_access = segment_pool_.AcquireReadAccess();
+    auto current_source_client = submission_access.Catalog().FindOwnerClientId(
+        selected_source_segment, RegionMedia::MEMORY);
+    if (!current_source_client || *current_source_client != select_client ||
         !metadata.HasReplica(
             [this, &selected_source_segment](const Replica& replica) {
                 if (!IsReplicaReadable(replica)) {
@@ -11599,7 +11609,7 @@ tl::expected<UUID, ErrorCode> MasterService::CreateCopyTask(
         return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     for (const auto& target : targets) {
-        if (!submission_access.IsSegmentAllocatable(target)) {
+        if (!submission_access.IsMemorySegmentAllocatable(target)) {
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
@@ -11648,14 +11658,13 @@ tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
         }
 
         const auto& metadata = accessor.Get();
-        ScopedSegmentAccess segment_accessor =
-            segment_manager_.getSegmentAccess();
-        if (!segment_accessor.ExistsSegmentName(target)) {
+        auto segment_accessor = segment_pool_.AcquireReadAccess();
+        if (!segment_accessor.ExistsMemorySegmentName(target)) {
             LOG(ERROR) << "key=" << key << ", target_segment=" << target
                        << ", error=target_segment_not_mounted";
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
-        if (!segment_accessor.IsSegmentAllocatable(target)) {
+        if (!segment_accessor.IsMemorySegmentAllocatable(target)) {
             LOG(ERROR) << "key=" << key << ", target_segment=" << target
                        << ", error=target_segment_not_allocatable";
             return tl::make_unexpected(
@@ -11696,13 +11705,14 @@ tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
             // replicas still belong to earlier registrations.
             select_client = source_session->ClientId();
         } else {
-            const auto error = segment_accessor.GetClientIdBySegmentName(
-                source, select_client);
-            if (error != ErrorCode::OK) {
+            const auto owner = segment_accessor.Catalog().FindOwnerClientId(
+                source, RegionMedia::MEMORY);
+            if (!owner) {
                 LOG(ERROR) << "key=" << key << ", segment_name=" << source
                            << ", error=client_id_not_found";
                 return tl::make_unexpected(ErrorCode::INTERNAL_ERROR);
             }
+            select_client = *owner;
         }
     }
 
@@ -11725,13 +11735,15 @@ tl::expected<UUID, ErrorCode> MasterService::CreateMoveTaskInternal(
                               : ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
     }
     const auto& metadata = submission_metadata.Get();
-    ScopedSegmentAccess submission_access = segment_manager_.getSegmentAccess();
-    UUID current_source_client;
+    auto submission_access = segment_pool_.AcquireReadAccess();
+    std::optional<UUID> current_source_client;
+    if (!retained_by_drain) {
+        current_source_client = submission_access.Catalog().FindOwnerClientId(
+            source, RegionMedia::MEMORY);
+    }
     if ((!retained_by_drain &&
-         (submission_access.GetClientIdBySegmentName(
-              source, current_source_client) != ErrorCode::OK ||
-          current_source_client != select_client)) ||
-        !submission_access.IsSegmentAllocatable(target) ||
+         (!current_source_client || *current_source_client != select_client)) ||
+        !submission_access.IsMemorySegmentAllocatable(target) ||
         !metadata.HasReplica([this, &source, &source_session,
                               retained_by_drain](const Replica& replica) {
             if (!IsReplicaReadable(replica) ||
@@ -11848,7 +11860,8 @@ bool MasterService::DrainJobStopRequested(const DrainJob& job) {
 }
 
 tl::expected<void, ErrorCode> MasterService::ValidateDrainRequestLocked(
-    ScopedSegmentAccess& segment_access, const CreateDrainJobRequest& request) {
+    const SegmentPool::WriteAccess& segment_access,
+    const CreateDrainJobRequest& request) {
     if (request.segments.empty() || request.max_concurrency == 0) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
@@ -11867,13 +11880,14 @@ tl::expected<void, ErrorCode> MasterService::ValidateDrainRequestLocked(
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
-        SegmentStatus status = SegmentStatus::UNDEFINED;
-        auto err = segment_access.GetSegmentStatusByName(segment_name, status);
-        if (err != ErrorCode::OK) {
-            return tl::make_unexpected(err);
+        const auto* mounted = segment_access.Catalog().FindPreferredByName(
+            segment_name, RegionMedia::MEMORY);
+        if (!mounted) {
+            return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
         }
-        if (status != SegmentStatus::OK && status != SegmentStatus::DRAINING &&
-            status != SegmentStatus::DRAINED) {
+        if (mounted->status != SegmentStatus::OK &&
+            mounted->status != SegmentStatus::DRAINING &&
+            mounted->status != SegmentStatus::DRAINED) {
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
@@ -11884,10 +11898,10 @@ tl::expected<void, ErrorCode> MasterService::ValidateDrainRequestLocked(
             unique_segments.contains(target_segment)) {
             return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
         }
-        if (!segment_access.ExistsSegmentName(target_segment)) {
+        if (!segment_access.ExistsMemorySegmentName(target_segment)) {
             return tl::make_unexpected(ErrorCode::SEGMENT_NOT_FOUND);
         }
-        if (!segment_access.IsSegmentAllocatable(target_segment)) {
+        if (!segment_access.IsMemorySegmentAllocatable(target_segment)) {
             return tl::make_unexpected(
                 ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
         }
@@ -11917,8 +11931,7 @@ tl::expected<UUID, ErrorCode> MasterService::CreateTimedDrainJob(
             now + std::chrono::milliseconds(static_cast<int64_t>(timeout_ms));
     }
     {
-        ScopedSegmentAccess segment_access =
-            segment_manager_.getSegmentAccess();
+        auto segment_access = segment_pool_.AcquireWriteAccess();
         auto valid = ValidateDrainRequestLocked(segment_access, request);
         if (!valid.has_value()) {
             return tl::make_unexpected(valid.error());
@@ -12139,7 +12152,7 @@ void MasterService::FinishDrainJobCancellation(DrainJob& job) {
 
     const bool timed_out = job.stop_reason.load(std::memory_order_relaxed) ==
                            DrainStopReason::TIMEOUT;
-    auto segments = segment_manager_.getSegmentAccess();
+    auto segments = segment_pool_.AcquireWriteAccess();
     for (const auto& name : job.request.segments) {
         // Timed-out sources keep their status so a new job can resume.
         if (!timed_out) {
@@ -12156,12 +12169,14 @@ std::optional<std::string> MasterService::SelectDrainTargetForKey(
     const std::vector<std::string>& existing_segments, size_t object_size,
     const std::string& source_segment, const CreateDrainJobRequest& request,
     const std::unordered_set<std::string>* failed_targets) {
-    ScopedSegmentAccess segment_access = segment_manager_.getSegmentAccess();
+    auto segment_access = segment_pool_.AcquireReadAccess();
     std::vector<std::string> candidate_segments = request.target_segments;
     if (candidate_segments.empty()) {
-        auto err = segment_access.GetAllSegments(candidate_segments);
-        if (err != ErrorCode::OK) {
-            return std::nullopt;
+        for (const auto& mounted : segment_access.Catalog().Regions()) {
+            if (IsMemoryRegionKind(mounted.kind) &&
+                mounted.status == SegmentStatus::OK) {
+                candidate_segments.push_back(mounted.segment.name);
+            }
         }
     }
 
@@ -12179,12 +12194,12 @@ std::optional<std::string> MasterService::SelectDrainTargetForKey(
                       candidate) != existing_segments.end()) {
             continue;
         }
-        if (!segment_access.IsSegmentAllocatable(candidate) ||
+        if (!segment_access.IsMemorySegmentAllocatable(candidate) ||
             !segment_access.CanCopyWithinFabric(source_segment, candidate)) {
             continue;
         }
         size_t used = 0, capacity = 0;
-        if (segment_access.QuerySegments(candidate, used, capacity) !=
+        if (segment_access.QueryMemorySegmentUsage(candidate, used, capacity) !=
                 ErrorCode::OK ||
             capacity == 0 || used > capacity || object_size > capacity - used) {
             continue;
@@ -12497,7 +12512,7 @@ bool MasterService::MaybeCompleteDrainJob(DrainJob& job) {
     std::vector<size_t> sources_to_scan;
     bool all_idle = true;
     {
-        auto segments = segment_manager_.getSegmentAccess();
+        auto segments = segment_pool_.AcquireReadAccess();
         for (size_t i = 0; i < plan.sources.size(); ++i) {
             const auto& source = plan.sources[i];
             all_idle &= source.outstanding == 0;
@@ -12528,7 +12543,7 @@ bool MasterService::MaybeCompleteDrainJob(DrainJob& job) {
 
     bool all_drained;
     {
-        auto segments = segment_manager_.getSegmentAccess();
+        auto segments = segment_pool_.AcquireWriteAccess();
         const auto verify_after =
             std::chrono::steady_clock::now() + kDrainSourceVerificationInterval;
         for (size_t index : sources_to_scan) {
@@ -12936,192 +12951,46 @@ std::string MasterService::SerializeMetadataForOpLogFromReplicaDescriptors(
     return std::string(result.begin(), result.end());
 }
 
-ErrorCode MasterService::InitializeBatchOpLogWriter(
-    std::shared_ptr<HaKvBackend> backend, bool require_fenced_writer) {
-    if (!backend || !backend->SupportsTxn()) {
-        return ErrorCode::INVALID_PARAMS;
-    }
-    if (require_fenced_writer && view_version_ == 0) {
-        LOG(ERROR) << "Fenced batch OpLog writer requires a non-zero acquired "
-                      "producer view";
-        return ErrorCode::INVALID_PARAMS;
-    }
-
-    auto storage = std::make_unique<OpLogBatchStorage>(cluster_id_, *backend);
-    DurablePrefix durable_prefix;
-    ErrorCode err = storage->InitDurablePrefix(durable_prefix);
-    if (err != ErrorCode::OK) {
-        return err;
-    }
-    if (require_fenced_writer) {
-        err = storage->ClaimProducerView(view_version_);
-        if (err != ErrorCode::OK) {
-            LOG(ERROR) << "Failed to claim producer view for batch OpLog "
-                       << "writer: " << toString(err);
-            return err;
-        }
-    }
-
-    OrderedOpLogWriterConfig writer_config;
-    writer_config.max_entries_per_batch = oplog_batch_max_entries_;
-    writer_config.initial_durable_prefix = durable_prefix;
-    OpLogBatchStorage* storage_ptr = storage.get();
-    const ViewVersionId producer_view_version = view_version_;
-    OrderedOpLogWriter::WriteBatchFn write_batch =
-        [storage_ptr, require_fenced_writer, producer_view_version](
-            const OpLogBatchRecord& batch,
-            const DurablePrefix& expected_prefix) {
-            if (require_fenced_writer) {
-                return storage_ptr->WriteBatchAndAdvancePrefix(
-                    batch, expected_prefix, producer_view_version);
-            }
-            return storage_ptr->WriteBatchAndAdvancePrefix(batch,
-                                                           expected_prefix);
-        };
-    auto writer =
-        batch_oplog_writer_factory_(writer_config, std::move(write_batch));
-    if (!writer) {
-        return ErrorCode::INVALID_PARAMS;
-    }
-    if (!writer->IsAccepting()) {
-        return writer->LastError();
-    }
-    writer->Start();
-
-    if (ordered_oplog_writer_) {
-        ordered_oplog_writer_->Stop();
-    }
-    batch_oplog_kv_backend_ = std::move(backend);
-    batch_oplog_storage_ = std::move(storage);
-    ordered_oplog_writer_ = std::move(writer);
-    ordered_oplog_writer_->ActivateRuntimeMetrics();
-    return ErrorCode::OK;
-}
-
 tl::expected<uint64_t, ErrorCode>
 MasterService::AppendOpLogVisibleBeforeDurable(OpType type,
                                                const std::string& tenant_id,
                                                const std::string& key,
                                                const std::string& payload) {
-    if (!enable_oplog_) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (!ordered_oplog_writer_) {
-        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-
-    const TenantId resolved_tenant(enable_multi_tenants_
-                                       ? tenant_id
-                                       : std::string(TenantId::kDefaultValue));
-    if (!resolved_tenant.IsValid()) {
-        return tl::unexpected(ErrorCode::TENANT_NOT_REGISTERED);
-    }
-
-    auto reservation = ordered_oplog_writer_->Reserve();
-    if (!reservation) {
-        return tl::unexpected(reservation.error());
-    }
     OpLogEntry entry;
     entry.op_type = type;
-    entry.tenant_id = resolved_tenant.value();
+    entry.tenant_id = tenant_id;
     entry.object_key = key;
     entry.payload = payload;
-    auto pending = ordered_oplog_writer_->Commit(std::move(reservation.value()),
-                                                 std::move(entry), nullptr);
-    if (!pending) {
-        return tl::unexpected(pending.error());
-    }
-    return pending.value().sequence_id();
+    return ha_journal_.Append(std::move(entry), nullptr);
 }
 
-tl::expected<OpLogEntry, ErrorCode>
-MasterService::AppendOpLogWithDurableFinalize(
+tl::expected<uint64_t, ErrorCode> MasterService::AppendOpLogWithDurableFinalize(
     OpType type, const std::string& tenant_id, const std::string& key,
     const std::string& payload, DurableFinalizeCallback callback) {
-    if (!enable_oplog_) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-
-    auto reservation = ReserveBatchOpLogSlot();
-    if (!reservation) {
-        return tl::unexpected(reservation.error());
-    }
-    return AppendReservedOpLogWithDurableFinalize(
-        std::move(reservation.value()), type, tenant_id, key, payload,
-        std::move(callback));
+    OpLogEntry entry;
+    entry.op_type = type;
+    entry.tenant_id = tenant_id;
+    entry.object_key = key;
+    entry.payload = payload;
+    return ha_journal_.Append(std::move(entry), std::move(callback));
 }
 
-tl::expected<OrderedOpLogWriter::Reservation, ErrorCode>
+tl::expected<HaJournal::Reservation, ErrorCode>
 MasterService::ReserveBatchOpLogSlot() {
-    if (!enable_oplog_) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (!ordered_oplog_writer_) {
-        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-    return ordered_oplog_writer_->Reserve();
+    return ha_journal_.Reserve();
 }
 
 tl::expected<uint64_t, ErrorCode>
-MasterService::AppendOpLogBatchWithDurableFinalize(
-    std::vector<OpLogEntry> entries, DurableFinalizeCallback callback) {
-    if (!enable_oplog_) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    if (!ordered_oplog_writer_) {
-        return tl::unexpected(ErrorCode::INTERNAL_ERROR);
-    }
-    if (entries.empty()) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    for (auto& entry : entries) {
-        const TenantId resolved_tenant(
-            enable_multi_tenants_ ? entry.tenant_id
-                                  : std::string(TenantId::kDefaultValue));
-        if (!resolved_tenant.IsValid()) {
-            return tl::unexpected(ErrorCode::TENANT_NOT_REGISTERED);
-        }
-        entry.tenant_id = resolved_tenant.value();
-    }
-    auto reservation = ordered_oplog_writer_->ReserveBatch(entries.size());
-    if (!reservation) {
-        return tl::unexpected(reservation.error());
-    }
-    auto pending = ordered_oplog_writer_->CommitBatch(
-        std::move(reservation.value()), std::move(entries),
-        std::move(callback));
-    if (!pending) {
-        return tl::unexpected(pending.error());
-    }
-    return pending.value().back().sequence_id();
-}
-
-tl::expected<OpLogEntry, ErrorCode>
 MasterService::AppendReservedOpLogWithDurableFinalize(
-    OrderedOpLogWriter::Reservation&& reservation, OpType type,
+    HaJournal::Reservation&& reservation, OpType type,
     const std::string& tenant_id, const std::string& key,
     const std::string& payload, DurableFinalizeCallback callback) {
-    if (!enable_oplog_) {
-        return tl::unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    const TenantId resolved_tenant(enable_multi_tenants_
-                                       ? tenant_id
-                                       : std::string(TenantId::kDefaultValue));
-    if (!resolved_tenant.IsValid()) {
-        return tl::unexpected(ErrorCode::TENANT_NOT_REGISTERED);
-    }
     OpLogEntry entry;
     entry.op_type = type;
-    entry.tenant_id = resolved_tenant.value();
+    entry.tenant_id = tenant_id;
     entry.object_key = key;
     entry.payload = payload;
-    auto pending = ordered_oplog_writer_->Commit(std::move(reservation), entry,
-                                                 std::move(callback));
-    if (!pending) {
-        return tl::unexpected(pending.error());
-    }
-    entry.sequence_id = pending.value().sequence_id();
-    return entry;
+    return reservation.Commit(std::move(entry), std::move(callback));
 }
 
 tl::expected<void, ErrorCode> MasterService::PersistRemoveForHA(
@@ -13137,7 +13006,7 @@ tl::expected<void, ErrorCode> MasterService::PersistRemoveForHA(
 }
 
 tl::expected<void, ErrorCode> MasterService::PersistSegmentOpForHA(
-    const char* why, OrderedOpLogWriter::Reservation&& reservation,
+    const char* why, HaJournal::Reservation&& reservation,
     const OpLogEntry& entry, DurableFinalizeCallback callback) {
     auto result = AppendReservedOpLogWithDurableFinalize(
         std::move(reservation), entry.op_type, entry.tenant_id,
