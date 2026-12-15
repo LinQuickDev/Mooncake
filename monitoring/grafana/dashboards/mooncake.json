@@ -61,10 +61,13 @@
       },
       "gridPos": { "h": 8, "w": 12, "x": 12, "y": 1 },
       "id": 104,
+      "description": "vsegment and the traditional segment path are mutually exclusive. Only one pair of series has data: the replica-tier pair (master_*) is absent when vsegment carries memory, and the vsegment pair (mooncake_vsegment_*) is absent otherwise. master_memory_tier_in_use tells which tier is active.",
       "options": { "legend": { "calcs": ["mean", "lastNotNull", "max"], "displayMode": "table", "placement": "bottom" }, "tooltip": { "mode": "multi", "sort": "desc" } },
       "targets": [
-        { "expr": "master_allocated_bytes", "legendFormat": "Memory Allocated", "refId": "A" },
-        { "expr": "master_total_capacity_bytes", "legendFormat": "Memory Capacity", "refId": "B" }
+        { "expr": "master_allocated_bytes", "legendFormat": "Allocated (replica tier)", "refId": "A" },
+        { "expr": "master_total_capacity_bytes", "legendFormat": "Capacity (replica tier)", "refId": "B" },
+        { "expr": "mooncake_vsegment_allocated_bytes", "legendFormat": "Allocated (vsegment)", "refId": "C" },
+        { "expr": "mooncake_vsegment_total_capacity_bytes", "legendFormat": "Capacity (vsegment)", "refId": "D" }
       ],
       "title": "Memory Storage",
       "type": "timeseries"
@@ -77,8 +80,9 @@
       },
       "gridPos": { "h": 4, "w": 4, "x": 0, "y": 5 },
       "id": 105,
+      "description": "Usage of the active memory tier. Falls back to the vsegment gauges when the replica-tier series are absent (vsegment carries memory). The two tiers have different capacity definitions, so this is a per-tier ratio, never a mix.",
       "options": { "colorMode": "background", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" },
-      "targets": [{ "expr": "100 * master_allocated_bytes / master_total_capacity_bytes", "legendFormat": "", "refId": "A" }],
+      "targets": [{ "expr": "100 * (master_allocated_bytes or mooncake_vsegment_allocated_bytes) / (master_total_capacity_bytes or mooncake_vsegment_total_capacity_bytes)", "legendFormat": "", "refId": "A" }],
       "title": "Memory Usage %",
       "type": "stat"
     },

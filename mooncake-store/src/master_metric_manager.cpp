@@ -40,6 +40,10 @@ MasterMetricManager::MasterMetricManager()
       mem_total_capacity_per_segment_(
           "segment_total_capacity_bytes",
           "Total memory capacity of the mounted segment", {"segment"}),
+      memory_tier_in_use_metric_(
+          "master_memory_tier_in_use",
+          "1 when the traditional memory replica tier is in use; 0 when it is "
+          "not applicable because vsegment carries memory"),
       nof_allocated_size_(
           "master_nof_allocated_bytes",
           "Total nof ssd bytes currently allocated across all segments"),
@@ -953,6 +957,14 @@ void MasterMetricManager::project_storage_usage(
     dfs_total_capacity_.update(
         static_cast<int64_t>(snapshot.dfs.capacity_bytes));
     dfs_file_count_.update(static_cast<int64_t>(snapshot.dfs.file_count));
+}
+
+void MasterMetricManager::set_memory_tier_in_use(bool in_use) {
+    memory_tier_in_use_.store(in_use, std::memory_order_release);
+}
+
+bool MasterMetricManager::memory_tier_in_use() const {
+    return memory_tier_in_use_.load(std::memory_order_acquire);
 }
 
 int64_t MasterMetricManager::get_segment_allocated_nof_size(
@@ -2450,10 +2462,19 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(allocator_metric_);
 
     // Serialize Gauges
-    serialize_metric(mem_allocated_size_);
-    serialize_metric(mem_total_capacity_);
-    serialize_metric(mem_allocated_size_per_segment_);
-    serialize_metric(mem_total_capacity_per_segment_);
+    // When vsegment carries memory the memory tier is disabled by design:
+    // omit its series instead of publishing a constant zero that reads as
+    // "memory is free". The mode gauge stays so the absence is explainable.
+    const bool tier_in_use =
+        memory_tier_in_use_.load(std::memory_order_acquire);
+    memory_tier_in_use_metric_.update(tier_in_use ? 1 : 0);
+    serialize_metric(memory_tier_in_use_metric_);
+    if (tier_in_use) {
+        serialize_metric(mem_allocated_size_);
+        serialize_metric(mem_total_capacity_);
+        serialize_metric(mem_allocated_size_per_segment_);
+        serialize_metric(mem_total_capacity_per_segment_);
+    }
     serialize_metric(nof_allocated_size_);
     serialize_metric(nof_total_capacity_);
     serialize_metric(nof_allocated_size_per_segment_);
@@ -2608,10 +2629,12 @@ std::string MasterMetricManager::serialize_metrics() {
     serialize_metric(eviction_attempts_);
     serialize_metric(evicted_key_count_);
     serialize_metric(evicted_size_);
-    serialize_metric(mem_eviction_success_);
-    serialize_metric(mem_eviction_attempts_);
-    serialize_metric(mem_evicted_key_count_);
-    serialize_metric(mem_evicted_size_);
+    if (tier_in_use) {
+        serialize_metric(mem_eviction_success_);
+        serialize_metric(mem_eviction_attempts_);
+        serialize_metric(mem_evicted_key_count_);
+        serialize_metric(mem_evicted_size_);
+    }
     serialize_metric(nof_eviction_success_);
     serialize_metric(nof_eviction_attempts_);
     serialize_metric(nof_evicted_key_count_);
@@ -3074,12 +3097,18 @@ std::string MasterMetricManager::get_summary_string(
     };
 
     if (begin_section(static_cast<uint32_t>(MasterMetricsSection::kOverview))) {
-        ss << "Mem Storage: " << byte_size_to_string(mem_allocated) << " / "
-           << byte_size_to_string(mem_capacity);
-        if (mem_capacity > 0) {
-            ss << " (" << std::fixed << std::setprecision(1)
-               << ((double)mem_allocated / (double)mem_capacity * 100.0)
-               << "%)";
+        if (memory_tier_in_use()) {
+            ss << "Mem Storage: " << byte_size_to_string(mem_allocated)
+               << " / " << byte_size_to_string(mem_capacity);
+            if (mem_capacity > 0) {
+                ss << " (" << std::fixed << std::setprecision(1)
+                   << ((double)mem_allocated / (double)mem_capacity * 100.0)
+                   << "%)";
+            }
+        } else {
+            // vsegment carries memory: the traditional tier is disabled by
+            // design, so a constant 0 would read as "memory is free".
+            ss << "Mem Storage: n/a (vsegment enabled)";
         }
         int64_t file_display_capacity = get_total_file_capacity();
         ss << " | NVMe-oF SSD: " << byte_size_to_string(nof_allocated) << " / "
@@ -3342,11 +3371,16 @@ std::string MasterMetricManager::get_summary_string(
            << "keys=" << evicted_key_count << ", "
            << "size=" << byte_size_to_string(evicted_size);
         // mem eviction
-        ss << " | Mem Eviction: "
-           << "Success/Attempts=" << mem_eviction_success << "/"
-           << mem_eviction_attempts << ", "
-           << "keys=" << mem_evicted_key_count << ", "
-           << "size=" << byte_size_to_string(mem_evicted_size);
+        if (memory_tier_in_use()) {
+            ss << " | Mem Eviction: "
+               << "Success/Attempts=" << mem_eviction_success << "/"
+               << mem_eviction_attempts << ", "
+               << "keys=" << mem_evicted_key_count << ", "
+               << "size=" << byte_size_to_string(mem_evicted_size);
+        } else {
+            // Same disabled path as "Mem Storage" above.
+            ss << " | Mem Eviction: n/a (vsegment enabled)";
+        }
         // nof eviction
         ss << " | NoF Eviction: "
            << "Success/Attempts=" << nof_eviction_success << "/"

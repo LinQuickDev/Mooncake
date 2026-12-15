@@ -11,6 +11,7 @@
 
 #include <ylt/coro_http/coro_http_client.hpp>
 
+#include "common/byte_size.h"
 #include "common/network.h"
 #include "master_admin_service.h"
 #include "master_service.h"
@@ -21,6 +22,8 @@
 #include "master_metric_manager.h"
 #include "version.h"
 #include "io_pattern/runtime.h"
+#include "vsegment/vsegment_metrics.h"
+#include "vsegment/vsegment_service.h"
 
 namespace mooncake::test {
 
@@ -1446,6 +1449,236 @@ TEST_F(MasterMetricsTest, AdminMetricsExposeIoPatternFeedbackFromAccesses) {
               std::string::npos);
     EXPECT_NE(summary.body.find("feedback_samples=1"), std::string::npos);
     admin_server.Stop();
+}
+
+// --- Memory tier applicability under vsegment -------------------------------
+//
+// vsegment and the traditional segment path are mutually exclusive by design.
+// Once vsegment carries capacity, the memory-tier series and the "Mem Storage"
+// / "Mem Eviction" summary fields describe a disabled path: publishing a
+// constant zero there reads as "memory is free" next to the vsegment numbers.
+
+namespace {
+
+constexpr char kMemTierNa[] = "n/a (vsegment enabled)";
+
+// Anchors carry the trailing space (or the label brace) so a different metric
+// cannot match by substring: "nof_segment_allocated_bytes" contains
+// "segment_allocated_bytes".
+constexpr char kMemoryTierSeries[][40] = {
+    "master_allocated_bytes ",
+    "master_total_capacity_bytes ",
+    "segment_allocated_bytes{",
+    "segment_total_capacity_bytes{",
+    "master_successful_evictions_mem ",
+    "master_attempted_evictions_mem ",
+    "master_evicted_key_count_mem ",
+    "master_evicted_size_bytes_mem ",
+};
+
+TieredStorageUsageSnapshot MemoryTierSnapshot() {
+    TieredStorageUsageSnapshot snapshot;
+    snapshot.memory.used_bytes = 4096;
+    snapshot.memory.capacity_bytes = 8 * 1024 * 1024;
+    snapshot.memory.segments["mem-tier-segment"] = {4096, 8 * 1024 * 1024};
+    snapshot.nof.used_bytes = 1024;
+    snapshot.nof.capacity_bytes = 4 * 1024 * 1024;
+    return snapshot;
+}
+
+}  // namespace
+
+TEST_F(MasterMetricsTest, MemoryTierSummaryKeepsNumbersWithoutVsegment) {
+    auto& metrics = MasterMetricManager::instance();
+    metrics.project_storage_usage(MemoryTierSnapshot());
+    metrics.set_memory_tier_in_use(true);
+
+    const std::string summary = metrics.get_summary_string();
+    EXPECT_NE(summary.find("Mem Storage: " + byte_size_to_string(4096) +
+                           " / " + byte_size_to_string(8 * 1024 * 1024)),
+              std::string::npos);
+    EXPECT_EQ(summary.find(kMemTierNa), std::string::npos);
+    EXPECT_NE(summary.find("Mem Eviction: Success/Attempts="),
+              std::string::npos);
+
+    metrics.project_storage_usage({});
+    metrics.set_memory_tier_in_use(true);
+}
+
+TEST_F(MasterMetricsTest, MemoryTierSummaryReportsNaUnderVsegment) {
+    auto& metrics = MasterMetricManager::instance();
+    metrics.project_storage_usage(MemoryTierSnapshot());
+    metrics.set_memory_tier_in_use(false);
+
+    const std::string summary = metrics.get_summary_string();
+    EXPECT_NE(summary.find(std::string("Mem Storage: ") + kMemTierNa),
+              std::string::npos);
+    EXPECT_NE(summary.find(std::string("Mem Eviction: ") + kMemTierNa),
+              std::string::npos);
+    EXPECT_EQ(summary.find("Mem Storage: " + byte_size_to_string(4096)),
+              std::string::npos);
+    // Sections that do not belong to the memory tier stay untouched.
+    EXPECT_NE(summary.find("NVMe-oF SSD: "), std::string::npos);
+    EXPECT_NE(summary.find("SSD Storage: "), std::string::npos);
+    EXPECT_NE(summary.find("Keys: "), std::string::npos);
+    EXPECT_NE(summary.find("Eviction: "), std::string::npos);
+    EXPECT_NE(summary.find("NoF Eviction: "), std::string::npos);
+
+    metrics.project_storage_usage({});
+    metrics.set_memory_tier_in_use(true);
+}
+
+TEST_F(MasterMetricsTest, MemoryTierFlagTogglesWithoutSticking) {
+    auto& metrics = MasterMetricManager::instance();
+    metrics.project_storage_usage(MemoryTierSnapshot());
+
+    for (bool in_use : {true, false, true, false}) {
+        metrics.set_memory_tier_in_use(in_use);
+        const std::string summary = metrics.get_summary_string();
+        if (in_use) {
+            EXPECT_NE(
+                summary.find("Mem Storage: " + byte_size_to_string(4096)),
+                std::string::npos);
+            EXPECT_EQ(summary.find(kMemTierNa), std::string::npos);
+        } else {
+            EXPECT_NE(summary.find(std::string("Mem Storage: ") + kMemTierNa),
+                      std::string::npos);
+            EXPECT_EQ(
+                summary.find("Mem Storage: " + byte_size_to_string(4096)),
+                std::string::npos);
+        }
+    }
+
+    metrics.project_storage_usage({});
+    metrics.set_memory_tier_in_use(true);
+}
+
+TEST_F(MasterMetricsTest, SerializeMetricsOmitsMemoryTierSeriesUnderVsegment) {
+    auto& metrics = MasterMetricManager::instance();
+    metrics.project_storage_usage(MemoryTierSnapshot());
+    metrics.inc_mem_eviction_success(1, 4096);
+    metrics.set_memory_tier_in_use(false);
+
+    // Two rounds: the mode gauge must stay visible even when its value is an
+    // unchanged zero, otherwise the missing series cannot be explained.
+    for (int round = 0; round < 2; ++round) {
+        const std::string serialized = metrics.serialize_metrics();
+        for (const auto& anchor : kMemoryTierSeries) {
+            EXPECT_EQ(serialized.find(anchor), std::string::npos) << anchor;
+        }
+        EXPECT_NE(serialized.find("master_memory_tier_in_use 0"),
+                  std::string::npos);
+        // An unrelated tier keeps its series.
+        EXPECT_NE(serialized.find("master_total_nof_capacity_bytes "),
+                  std::string::npos);
+    }
+
+    metrics.project_storage_usage({});
+    metrics.set_memory_tier_in_use(true);
+}
+
+TEST_F(MasterMetricsTest, SerializeMetricsKeepsMemoryTierSeriesWithoutVsegment) {
+    auto& metrics = MasterMetricManager::instance();
+    metrics.project_storage_usage(MemoryTierSnapshot());
+    metrics.inc_mem_eviction_success(1, 4096);
+    metrics.set_memory_tier_in_use(true);
+
+    const std::string serialized = metrics.serialize_metrics();
+    for (const auto& anchor : kMemoryTierSeries) {
+        EXPECT_NE(serialized.find(anchor), std::string::npos) << anchor;
+    }
+    EXPECT_NE(serialized.find("master_memory_tier_in_use 1"),
+              std::string::npos);
+
+    metrics.project_storage_usage({});
+    metrics.set_memory_tier_in_use(true);
+}
+
+TEST_F(MasterMetricsTest, AdminOutputsFollowVsegmentCapacity) {
+    WrappedMasterServiceConfig service_config;
+    service_config.default_kv_lease_ttl = 100;
+    service_config.enable_metric_reporting = false;
+    auto service = std::make_shared<WrappedMasterService>(service_config);
+
+    Segment segment;
+    segment.id = generate_uuid();
+    segment.name = "mem_tier_na_segment";
+    segment.base = 0x400000000;
+    segment.size = 8 * 1024 * 1024;
+    UUID client_id = generate_uuid();
+    ASSERT_TRUE(service->MountSegment(segment, client_id).has_value());
+
+    const int http_port = getFreeTcpPort();
+    MasterAdminServer admin_server(static_cast<uint16_t>(http_port),
+                                   /*enable_metric_reporting=*/false);
+    ASSERT_TRUE(admin_server.Start());
+    admin_server.SetRuntimeState(ha::MasterRuntimeState::kServing);
+    admin_server.SetServiceDelegate(service);
+    admin_server.SetServiceAvailable(true);
+
+    auto& vsegment_metrics = vsegment::VSegmentMetrics::Instance();
+    vsegment_metrics.SetGauges(vsegment::VSegmentGaugeValues{});
+
+    // vsegment carries no capacity: the memory tier behaves as before.
+    auto summary = FetchUrl(http_port, "/metrics/summary");
+    ASSERT_EQ(summary.http_status, 200);
+    EXPECT_NE(summary.body.find("Mem Storage: "), std::string::npos);
+    EXPECT_EQ(summary.body.find(kMemTierNa), std::string::npos);
+    EXPECT_EQ(summary.body.find("vsegment={"), std::string::npos);
+    auto body = FetchUrl(http_port, "/metrics");
+    ASSERT_EQ(body.http_status, 200);
+    EXPECT_NE(body.body.find("master_total_capacity_bytes "),
+              std::string::npos);
+    EXPECT_NE(body.body.find("master_memory_tier_in_use 1"),
+              std::string::npos);
+
+    // vsegment carries capacity: the memory tier becomes not applicable.
+    vsegment::VSegmentGaugeValues values;
+    values.quota_bytes = 8 * 1024 * 1024;
+    values.total_capacity_bytes = 4 * 1024 * 1024;
+    values.formed_capacity_bytes = 4 * 1024 * 1024;
+    values.formed_free_bytes = 4 * 1024 * 1024;
+    values.available_bytes = 4 * 1024 * 1024;
+    vsegment_metrics.SetGauges(values);
+
+    summary = FetchUrl(http_port, "/metrics/summary");
+    ASSERT_EQ(summary.http_status, 200);
+    EXPECT_NE(summary.body.find(std::string("Mem Storage: ") + kMemTierNa),
+              std::string::npos);
+    EXPECT_NE(summary.body.find(std::string("Mem Eviction: ") + kMemTierNa),
+              std::string::npos);
+    EXPECT_NE(summary.body.find("vsegment={"), std::string::npos);
+    EXPECT_NE(summary.body.find("segments=" +
+                                byte_size_to_string(8 * 1024 * 1024)),
+              std::string::npos);
+
+    body = FetchUrl(http_port, "/metrics");
+    ASSERT_EQ(body.http_status, 200);
+    EXPECT_EQ(body.body.find("master_total_capacity_bytes "),
+              std::string::npos);
+    EXPECT_EQ(body.body.find("master_allocated_bytes "), std::string::npos);
+    EXPECT_EQ(body.body.find("segment_allocated_bytes{"), std::string::npos);
+    EXPECT_NE(body.body.find("master_memory_tier_in_use 0"),
+              std::string::npos);
+
+    vsegment_metrics.SetGauges(vsegment::VSegmentGaugeValues{});
+    admin_server.Stop();
+}
+
+TEST_F(MasterMetricsTest, VSegmentStorageLogLineReportsMountedSegments) {
+    auto& metrics = MasterMetricManager::instance();
+    metrics.project_storage_usage(MemoryTierSnapshot());
+
+    MasterService master;
+    master.SetVSegmentService(std::make_shared<vsegment::VSegmentService>(
+        vsegment::PartitionPhysicalQuotaSnapshot{}));
+
+    const std::string line = master.GetVSegmentStorageLogLine();
+    EXPECT_NE(line.find("VSegment Storage: "), std::string::npos);
+    EXPECT_NE(line.find(", segments " + byte_size_to_string(8 * 1024 * 1024)),
+              std::string::npos);
+
+    metrics.project_storage_usage({});
 }
 
 }  // namespace mooncake::test

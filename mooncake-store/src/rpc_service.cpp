@@ -2505,7 +2505,11 @@ std::string MasterService::GetVSegmentStorageLogLine() const {
        << metrics.used_ratio() * 100.0 << "%), available "
        << byte_size_to_string(metrics.available_bytes()) << ", formed "
        << byte_size_to_string(metrics.formed_capacity_bytes()) << ", quota "
-       << byte_size_to_string(metrics.quota_bytes());
+       << byte_size_to_string(metrics.quota_bytes()) << ", segments "
+       // Total capacity of the mounted memory segments. quota is the range
+       // vsegment may carve out, so it cannot stand in for this value.
+       << byte_size_to_string(
+              MasterMetricManager::instance().get_total_mem_capacity());
     return os.str();
 }
 

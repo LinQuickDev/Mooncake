@@ -103,6 +103,19 @@ class MasterMetricManager {
      */
     void project_storage_usage(const TieredStorageUsageSnapshot& snapshot);
 
+    /**
+     * @brief Marks whether the traditional memory replica tier is in use.
+     *
+     * vsegment and the traditional segment path are mutually exclusive by
+     * design. When vsegment carries memory, the memory-tier gauges and the
+     * "Mem Storage" / "Mem Eviction" summary fields describe a disabled path,
+     * so they are omitted from /metrics and reported as "n/a" in the summary
+     * instead of showing a constant zero. Defaults to true, which keeps the
+     * previous output for a master without vsegment.
+     */
+    void set_memory_tier_in_use(bool in_use);
+    bool memory_tier_in_use() const;
+
     enum class CacheHitStat {
         MEMORY_HITS,
         SSD_HITS,
@@ -674,6 +687,10 @@ class MasterMetricManager {
     ylt::metric::dynamic_gauge_1t
         mem_total_capacity_per_segment_;  // Segment memory capacity update for
                                           // gauge
+    // 1 = the traditional memory replica tier is in use; 0 = not applicable
+    // because vsegment carries memory (see set_memory_tier_in_use).
+    std::atomic<bool> memory_tier_in_use_{true};
+    ylt::metric::gauge_t memory_tier_in_use_metric_;
 
     // NoF Segment Metrics
     ylt::metric::gauge_t

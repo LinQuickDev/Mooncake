@@ -623,6 +623,9 @@ std::string MasterAdminServer::BuildMetricsSummaryText() const {
             << ", formed="
             << byte_size_to_string(vsegment_metrics.formed_capacity_bytes())
             << ", quota=" << byte_size_to_string(vsegment_metrics.quota_bytes())
+            << ", segments="
+            << byte_size_to_string(
+                   MasterMetricManager::instance().get_total_mem_capacity())
             << "}";
     }
     if (snapshot.leader_view.has_value()) {
@@ -707,6 +710,13 @@ void MasterAdminServer::RefreshStorageMetrics() const {
                              ? runtime.service->GetStorageUsageSnapshot()
                              : TieredStorageUsageSnapshot{};
     MasterMetricManager::instance().project_storage_usage(storage);
+    // vsegment and the traditional segment path are mutually exclusive by
+    // design: once vsegment carries capacity, the memory tier gauges and the
+    // "Mem Storage" / "Mem Eviction" summary fields describe a disabled path.
+    // Every reader below calls this function first, so one write here covers
+    // the periodic log line, /metrics and /metrics/summary.
+    MasterMetricManager::instance().set_memory_tier_in_use(
+        vsegment::VSegmentMetrics::Instance().total_capacity_bytes() == 0);
 }
 
 template <typename Handler>

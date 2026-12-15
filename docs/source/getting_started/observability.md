@@ -37,7 +37,7 @@ The metrics block consists of the following sections:
 
 | Field | Description |
 |-------|-------------|
-| `Mem Storage` | Current memory usage / total memory capacity, with percentage |
+| `Mem Storage` | Current memory usage / total memory capacity, with percentage. Reported as `n/a (vsegment enabled)` when vsegment carries memory — see [VSegment mode](#vsegment-mode) |
 | `SSD Storage` | Current SSD-backed storage usage / total SSD capacity |
 
 #### Keys and Clients
@@ -106,8 +106,48 @@ Eviction counters are **deltas** between two consecutive log outputs — they sh
 | `AllocFail` | Number of PutStart/UpsertStart failures caused by replica allocation failure (triggers eviction) in this window |
 | `keys` | Number of keys evicted in this window |
 | `size` | Total size of evicted data in this window |
+| `Mem Eviction` | Memory-tier eviction counters. Reported as `n/a (vsegment enabled)` when vsegment carries memory — see [VSegment mode](#vsegment-mode) |
 | `Discard: Released/Total` | Released (cleaned up) vs. total discarded PutStart staging replicas (live values) |
 | `StagingSize` | Current size of discarded but not-yet-released staging buffers (live value) |
+
+## VSegment mode
+
+vsegment and the traditional segment path are mutually exclusive by design. Once
+vsegment carries capacity, memory is accounted by vsegment alone, and the
+memory-tier fields of the traditional path describe a disabled path. Reporting a
+constant zero there would read as "memory is free" next to the vsegment numbers,
+so they are reported as not applicable instead:
+
+```
+Mem Storage: n/a (vsegment enabled) | NVMe-oF SSD: 0 B / 0 B | Keys: 38491 (soft-pinned: 0) | ...
+Eviction: Success/Attempts=0/0, AllocFail=0, PartialAlloc=0, keys=0, size=0 B | Mem Eviction: n/a (vsegment enabled) | NoF Eviction: ...
+VSegment Storage: 300.71 GB / 512.00 GB (58.7%), available 211.29 GB, formed 456.88 GB, quota 512.00 GB, segments 512.00 GB
+```
+
+The independent `VSegment Storage` line carries the memory numbers in this mode:
+
+| Field | Description |
+|-------|-------------|
+| `used / capacity (pct)` | vsegment logical bytes allocated over writable capacity |
+| `available` | `capacity - allocated` |
+| `formed` | Capacity of created (non-retired) vsegments |
+| `quota` | Sum of quota extent lengths |
+| `segments` | Total capacity of the mounted memory segments. `quota` is only the range vsegment may carve out, so it cannot stand in for this value |
+
+`GET /metrics` follows the same rule: when vsegment carries capacity, the
+memory-tier series are omitted rather than exported as zero, and the gauge
+`master_memory_tier_in_use` reports `0` (`1` when the traditional memory replica
+tier is in use). The omitted series are:
+
+- `master_allocated_bytes`, `master_total_capacity_bytes`,
+  `segment_allocated_bytes`, `segment_total_capacity_bytes`
+- `master_successful_evictions_mem`, `master_attempted_evictions_mem`,
+  `master_evicted_key_count_mem`, `master_evicted_size_bytes_mem`
+
+Memory usage in this mode is exported by the `mooncake_vsegment_*` gauges
+instead. Dashboards and alerts that read the memory-tier series should treat
+their absence as "vsegment mode" (check `master_memory_tier_in_use`) rather than
+as a scrape failure.
 
 ## Prometheus Metrics Endpoint
 
