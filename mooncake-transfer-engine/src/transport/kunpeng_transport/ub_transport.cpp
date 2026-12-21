@@ -547,7 +547,7 @@ struct UbSliceLengthCalculator {
 };
 
 // Defined below, next to UbTransport::selectDevice.
-static int selectDeviceImpl(const Transport::SegmentDesc* desc, uint64_t offset,
+static int selectDeviceImpl(Transport::SegmentDesc* desc, uint64_t offset,
                             size_t length, std::string_view hint,
                             int& buffer_id, int& device_id, int retry_cnt,
                             bool require_remote_seg);
@@ -621,7 +621,7 @@ Status UbTransport::submitTransferTask(
         auto request_buffer_id = -1, request_device_id = -1;
         if (request.advise_retry_cnt == 0 &&
             selectDeviceImpl(local_segment_desc.get(), (uint64_t)request.source,
-                             request.length, request_buffer_id,
+                             request.length, /*hint=*/"", request_buffer_id,
                              request_device_id,
                              /*retry_cnt=*/0, /*require_remote_seg=*/false)) {
             request_buffer_id = -1;
@@ -677,8 +677,8 @@ Status UbTransport::submitTransferTask(
             while (retry_cnt < kMaxRetryCount && !found_device) {
                 if (selectDeviceImpl(local_segment_desc.get(),
                                      reinterpret_cast<uint64_t>(source_addr),
-                                     slice_length, buffer_id, device_id,
-                                     retry_cnt++,
+                                     slice_length, /*hint=*/"", buffer_id,
+                                     device_id, retry_cnt++,
                                      /*require_remote_seg=*/false))
                     continue;
                 if (device_id < 0 ||
@@ -903,7 +903,7 @@ static bool hasValidSegment(const Transport::SegmentDesc* desc,
 // may be local-only (empty tseg entries) and is indexed through l_seg_index.
 // Target selection, including the local loopback, keeps the strict default so
 // it never resolves to an empty tseg.
-static int selectDeviceImpl(const Transport::SegmentDesc* desc, uint64_t offset,
+static int selectDeviceImpl(Transport::SegmentDesc* desc, uint64_t offset,
                             size_t length, std::string_view hint,
                             int& buffer_id, int& device_id, int retry_cnt,
                             bool require_remote_seg) {
