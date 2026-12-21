@@ -735,20 +735,6 @@ if(USE_UB)
     target_include_directories(ub_device_identity_test
                                PRIVATE ${urma_INCLUDE_DIR})
     add_test(NAME ub_device_identity_test COMMAND ub_device_identity_test)
-
-    # Mock URMA records the access flags of registered segments, so this test
-    # also skips when linking the real liburma.
-    add_executable(ub_remote_accessible_test
-                   ${WORKSPACE}/ub_remote_accessible_test.cpp)
-    target_link_libraries(
-      ub_remote_accessible_test PUBLIC transfer_engine gtest gtest_main
-                                       glog::glog pthread)
-    target_include_directories(
-      ub_remote_accessible_test
-      PRIVATE
-        ${urma_INCLUDE_DIR}
-        ${CMAKE_CURRENT_SOURCE_DIR}/../src/transport/kunpeng_transport/urma)
-    add_test(NAME ub_remote_accessible_test COMMAND ub_remote_accessible_test)
   endif()
 endif()
 

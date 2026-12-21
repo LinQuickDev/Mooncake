@@ -126,17 +126,11 @@ class UbTransport : public Transport {
     int startHandshakeDaemon(std::string& local_server_name);
 
    public:
-    // require_remote_seg=false is only for selecting a local source buffer,
-    // which may be local-only (empty tseg entries) and is indexed through
-    // l_seg_index. Target selection keeps the strict default so a peer or a
-    // local loopback destination never resolves to an empty tseg.
     static int selectDevice(SegmentDesc* desc, uint64_t offset, size_t length,
-                            int& buffer_id, int& device_id, int retry_cnt = 0,
-                            bool require_remote_seg = true);
+                            int& buffer_id, int& device_id, int retry_cnt = 0);
     static int selectDevice(SegmentDesc* desc, uint64_t offset, size_t length,
                             std::string_view hint, int& buffer_id,
-                            int& device_id, int retry_cnt = 0,
-                            bool require_remote_seg = true);
+                            int& device_id, int retry_cnt = 0);
 
    private:
     std::vector<std::shared_ptr<UbContext>> context_list_;

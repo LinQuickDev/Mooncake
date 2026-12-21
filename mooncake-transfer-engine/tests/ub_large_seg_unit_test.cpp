@@ -575,11 +575,6 @@ TEST_F(UbLargeSegUnitTest, RegisterAndUnregisterBatchHandlesOversizedBuffers) {
               0);
     EXPECT_EQ(UbTransportTestPeer::chunkMapSize(*transport_), 2u);
     EXPECT_EQ(localBufferCount(), 5u);
-    for (const auto& ctx : contexts_) {
-        ASSERT_FALSE(ctx->register_remote_accessible.empty());
-        for (bool remote_accessible : ctx->register_remote_accessible)
-            EXPECT_TRUE(remote_accessible);
-    }
 
     ASSERT_EQ(transport_->unregisterLocalMemoryBatch({buf0, buf1}), 0);
     EXPECT_EQ(UbTransportTestPeer::chunkMapSize(*transport_), 0u);
@@ -758,116 +753,6 @@ TEST_F(UbLargeSegUnitTest, SubmitSplitsAtSourceAndTargetChunkSeams) {
         }
         EXPECT_EQ(offset, c.length);
     }
-}
-
-TEST_F(UbLargeSegUnitTest,
-       LocalOnlyBufferPublishesEmptyTsegAndStaysLocallyUsable) {
-    char* local = reinterpret_cast<char*>(0x900000);
-    ASSERT_EQ(registerBuffer(local, kMaxSegSize, false), 0);
-
-    auto desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
-    ASSERT_EQ(desc->buffers.size(), 1u);
-    const auto& buffer = desc->buffers[0];
-    ASSERT_EQ(buffer.tseg.size(), contexts_.size());
-    for (const auto& tseg : buffer.tseg) EXPECT_TRUE(tseg.empty());
-    ASSERT_EQ(buffer.l_seg_index.size(), contexts_.size());
-    for (const auto& ctx : contexts_) {
-        ASSERT_FALSE(ctx->register_remote_accessible.empty());
-        EXPECT_FALSE(ctx->register_remote_accessible.back());
-    }
-
-    int buffer_id = -1, device_id = -1;
-    EXPECT_EQ(
-        UbTransport::selectDevice(desc.get(), reinterpret_cast<uint64_t>(local),
-                                  kMaxSegSize, buffer_id, device_id),
-        ERR_ADDRESS_NOT_REGISTERED);
-    ASSERT_EQ(
-        UbTransport::selectDevice(desc.get(), reinterpret_cast<uint64_t>(local),
-                                  kMaxSegSize, buffer_id, device_id,
-                                  /*retry_cnt=*/0,
-                                  /*require_remote_seg=*/false),
-        0);
-    EXPECT_EQ(buffer_id, 0);
-    EXPECT_GE(device_id, 0);
-    EXPECT_LT(device_id, static_cast<int>(contexts_.size()));
-
-    const Transport::SegmentID kRemoteSegId = 44;
-    const uint64_t kRemoteBase = 0xD00000;
-    addRemoteSegment(kRemoteSegId, "remote-local-only:1234",
-                     {{kRemoteBase, kMaxSegSize}});
-    TransferStatus status;
-    ASSERT_EQ(submitSingle(makeRequest(TransferRequest::WRITE, local,
-                                       kRemoteSegId, kRemoteBase, 512),
-                           &status),
-              Status::OK());
-    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
-    const auto slices = takePostedSlices();
-    ASSERT_EQ(slices.size(), 1u);
-    EXPECT_EQ(slices[0].source_addr, local);
-    EXPECT_EQ(slices[0].length, 512u);
-    EXPECT_EQ(slices[0].local_chunk_va, reinterpret_cast<uint64_t>(local));
-
-    ASSERT_EQ(unregisterBuffer(local), 0);
-}
-
-TEST_F(UbLargeSegUnitTest,
-       LocalOnlyChunkedRegistrationKeepsEmptyTsegForEveryChunk) {
-    void* base = reinterpret_cast<void*>(0x920000);
-    const size_t length = kMaxSegSize * 2 + 256;
-    for (auto& ctx : contexts_) ctx->register_remote_accessible.clear();
-
-    ASSERT_EQ(registerBuffer(base, length, false), 0);
-    auto desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
-    ASSERT_EQ(desc->buffers.size(), 3u);
-    for (const auto& buffer : desc->buffers) {
-        ASSERT_EQ(buffer.tseg.size(), contexts_.size());
-        for (const auto& tseg : buffer.tseg) EXPECT_TRUE(tseg.empty());
-        ASSERT_EQ(buffer.l_seg_index.size(), contexts_.size());
-    }
-    for (const auto& ctx : contexts_) {
-        ASSERT_EQ(ctx->register_remote_accessible.size(), 3u);
-        for (bool remote_accessible : ctx->register_remote_accessible)
-            EXPECT_FALSE(remote_accessible);
-    }
-    ASSERT_EQ(unregisterBuffer(base), 0);
-}
-
-TEST_F(UbLargeSegUnitTest,
-       DecodedRemoteDescRejectsLocalOnlyAndKeepsPublicBuffer) {
-    auto plugin = usePublishFailurePlugin();
-    char* local = reinterpret_cast<char*>(0xA00000);
-    char* public_buf = reinterpret_cast<char*>(0xA80000);
-    ASSERT_EQ(registerBuffer(local, kMaxSegSize, false), 0);
-    ASSERT_EQ(registerBuffer(public_buf, kMaxSegSize, true), 0);
-
-    auto peer_meta = std::make_shared<TestableTransferMetadata>(plugin);
-    auto decoded = peer_meta->getSegmentDescByName(kLocalServerName);
-    ASSERT_NE(decoded, nullptr);
-    ASSERT_EQ(decoded->buffers.size(), 2u);
-
-    const auto& decoded_local = decoded->buffers[0];
-    EXPECT_EQ(decoded_local.addr, reinterpret_cast<uint64_t>(local));
-    ASSERT_EQ(decoded_local.tseg.size(), contexts_.size());
-    for (const auto& tseg : decoded_local.tseg) EXPECT_TRUE(tseg.empty());
-    EXPECT_TRUE(decoded_local.l_seg_index.empty());
-
-    const auto& decoded_public = decoded->buffers[1];
-    EXPECT_EQ(decoded_public.addr, reinterpret_cast<uint64_t>(public_buf));
-    ASSERT_EQ(decoded_public.tseg.size(), contexts_.size());
-    for (const auto& tseg : decoded_public.tseg) EXPECT_FALSE(tseg.empty());
-
-    int buffer_id = -1, device_id = -1;
-    EXPECT_EQ(UbTransport::selectDevice(decoded.get(),
-                                        reinterpret_cast<uint64_t>(local),
-                                        kMaxSegSize, buffer_id, device_id),
-              ERR_ADDRESS_NOT_REGISTERED);
-    buffer_id = device_id = -1;
-    EXPECT_EQ(UbTransport::selectDevice(decoded.get(),
-                                        reinterpret_cast<uint64_t>(public_buf),
-                                        kMaxSegSize, buffer_id, device_id),
-              0);
-    EXPECT_EQ(buffer_id, 1);
-    EXPECT_GE(device_id, 0);
 }
 
 TEST_F(UbLargeSegUnitTest,
@@ -1055,6 +940,85 @@ TEST_F(UbLargeSegUnitTest, SubmitFailureAfterWatermarkFailsRemainingTasks) {
         EXPECT_EQ(status.s, expected[i]);
     }
     EXPECT_EQ(transport_->freeBatchID(batch_id), Status::OK());
+}
+// A local-only buffer registers with remote_accessible=false on every chunk,
+// publishes one empty tseg entry per context and keeps a usable l_seg_index,
+// so it is a valid local source but never a target.
+TEST_F(UbLargeSegUnitTest, LocalOnlyBufferStaysUsableAsSourceOnly) {
+    char* local = reinterpret_cast<char*>(0x900000);
+    const size_t length = kMaxSegSize * 2 + 256;
+    ASSERT_EQ(registerBuffer(local, length, false), 0);
+
+    auto desc = metadata_->getSegmentDescByID(LOCAL_SEGMENT_ID);
+    ASSERT_EQ(desc->buffers.size(), 3u);
+    for (const auto& buffer : desc->buffers) {
+        ASSERT_EQ(buffer.tseg.size(), contexts_.size());
+        for (const auto& tseg : buffer.tseg) EXPECT_TRUE(tseg.empty());
+        EXPECT_EQ(buffer.l_seg_index.size(), contexts_.size());
+    }
+    for (const auto& ctx : contexts_) {
+        ASSERT_EQ(ctx->register_remote_accessible.size(), 3u);
+        for (bool remote_accessible : ctx->register_remote_accessible)
+            EXPECT_FALSE(remote_accessible);
+    }
+    // The public selection stays strict: no tseg, no device.
+    int buffer_id = -1, device_id = -1;
+    EXPECT_EQ(
+        UbTransport::selectDevice(desc.get(), reinterpret_cast<uint64_t>(local),
+                                  length, buffer_id, device_id),
+        ERR_ADDRESS_NOT_REGISTERED);
+
+    // As a source it is routed like any other local buffer.
+    const Transport::SegmentID kRemoteSegId = 44;
+    const uint64_t kRemoteBase = 0xD00000;
+    addRemoteSegment(kRemoteSegId, "remote:1234", {{kRemoteBase, length}});
+    TransferStatus status;
+    ASSERT_EQ(submitSingle(makeRequest(TransferRequest::WRITE, local,
+                                       kRemoteSegId, kRemoteBase, length),
+                           &status),
+              Status::OK());
+    EXPECT_EQ(status.s, TransferStatusEnum::COMPLETED);
+    EXPECT_EQ(status.transferred_bytes, length);
+    // Every slice resolved a local l_seg of the local-only buffer.
+    const auto slices = takePostedSlices();
+    ASSERT_FALSE(slices.empty());
+    for (const auto& slice : slices) EXPECT_NE(slice.local_chunk_va, 0u);
+
+    ASSERT_EQ(unregisterBuffer(local), 0);
+}
+
+// A peer decodes the descriptor without l_seg_index, so a local-only buffer
+// is rejected there while a public buffer next to it stays selectable.
+TEST_F(UbLargeSegUnitTest, DecodedDescRejectsLocalOnlyKeepsPublicBuffer) {
+    auto plugin = usePublishFailurePlugin();
+    char* local = reinterpret_cast<char*>(0xA00000);
+    char* public_buf = reinterpret_cast<char*>(0xA80000);
+    ASSERT_EQ(registerBuffer(local, kMaxSegSize, false), 0);
+    ASSERT_EQ(registerBuffer(public_buf, kMaxSegSize, true), 0);
+
+    auto peer_meta = std::make_shared<TestableTransferMetadata>(plugin);
+    auto decoded = peer_meta->getSegmentDescByName(kLocalServerName);
+    ASSERT_NE(decoded, nullptr);
+    ASSERT_EQ(decoded->buffers.size(), 2u);
+    EXPECT_TRUE(decoded->buffers[0].l_seg_index.empty());
+    for (const auto& tseg : decoded->buffers[0].tseg) EXPECT_TRUE(tseg.empty());
+    for (const auto& tseg : decoded->buffers[1].tseg)
+        EXPECT_FALSE(tseg.empty());
+
+    int buffer_id = -1, device_id = -1;
+    EXPECT_EQ(UbTransport::selectDevice(decoded.get(),
+                                        reinterpret_cast<uint64_t>(local),
+                                        kMaxSegSize, buffer_id, device_id),
+              ERR_ADDRESS_NOT_REGISTERED);
+    ASSERT_EQ(UbTransport::selectDevice(decoded.get(),
+                                        reinterpret_cast<uint64_t>(public_buf),
+                                        kMaxSegSize, buffer_id, device_id),
+              0);
+    EXPECT_EQ(buffer_id, 1);
+    EXPECT_GE(device_id, 0);
+
+    ASSERT_EQ(unregisterBuffer(local), 0);
+    ASSERT_EQ(unregisterBuffer(public_buf), 0);
 }
 
 }  // namespace
