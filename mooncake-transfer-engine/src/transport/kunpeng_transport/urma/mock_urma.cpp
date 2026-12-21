@@ -1,4 +1,5 @@
 #include "urma_api.h"
+#include "mock_urma.h"
 #include <sys/eventfd.h>
 #include <unistd.h>
 #include <algorithm>
@@ -27,6 +28,9 @@ std::map<urma_jfr_t *, int> jfr_map;
 std::map<urma_target_seg_t *, int> seg_map;
 std::map<urma_jetty_t *, int> jetty_map;
 std::map<urma_target_jetty_t *, int> target_jetty_map;
+std::vector<mooncake::mock_urma::Registration> registrations;
+std::atomic<uint64_t> import_calls{0};
+std::atomic<uint64_t> post_send_calls{0};
 
 urma_device_attr_t mock_device_attr = {
     .guid = {.raw = {10}},
@@ -73,6 +77,9 @@ urma_status_t urma_uninit(void) {
     seg_map.clear();
     jetty_map.clear();
     target_jetty_map.clear();
+    registrations.clear();
+    import_calls.store(0);
+    post_send_calls.store(0);
     return URMA_SUCCESS;
 }
 
@@ -295,6 +302,8 @@ urma_target_seg_t *urma_register_seg(urma_context_t *ctx, urma_seg_cfg_t *cfg) {
     seg->seg.ubva.va = cfg->va;
     seg->seg.len = cfg->len;
     seg->seg.token_id = cfg->token_value.token;
+    registrations.push_back({cfg->va, static_cast<uint64_t>(cfg->len),
+                             static_cast<uint32_t>(cfg->flag.bs.access)});
     seg_map[seg] = 1;
     return seg;
 }
@@ -312,6 +321,7 @@ urma_status_t urma_unregister_seg(urma_target_seg_t *seg) {
 urma_target_seg_t *urma_import_seg(urma_context_t *ctx, urma_seg_t *seg,
                                    urma_token_t *token_value, uint64_t addr,
                                    urma_import_seg_flag_t flag) {
+    import_calls.fetch_add(1);
     std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
     if (!ctx || !seg || !token_value ||
         context_map.find(ctx) == context_map.end()) {
@@ -429,6 +439,7 @@ urma_status_t urma_modify_jetty(urma_jetty_t *jetty, urma_jetty_attr_t *attr) {
 
 urma_status_t urma_post_jetty_send_wr(urma_jetty_t *jetty, urma_jfs_wr_t *wr,
                                       urma_jfs_wr_t **bad_wr) {
+    post_send_calls.fetch_add(1);
     {
         std::shared_lock<std::shared_mutex> lock(g_rw_mutex);
         if (!jetty || !wr || jetty_map.find(jetty) == jetty_map.end()) {
@@ -493,3 +504,26 @@ int urma_poll_jfc(urma_jfc_t *jfc, int num_entries, urma_cr_t *cr_list) {
     }
     return num_completed;
 }
+
+namespace mooncake {
+namespace mock_urma {
+
+std::vector<Registration> getRegistrations() {
+    std::shared_lock<std::shared_mutex> lock(g_rw_mutex);
+    return registrations;
+}
+
+void clearRegistrations() {
+    std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
+    registrations.clear();
+}
+
+Counters getCounters() { return {import_calls.load(), post_send_calls.load()}; }
+
+void resetCounters() {
+    import_calls.store(0);
+    post_send_calls.store(0);
+}
+
+}  // namespace mock_urma
+}  // namespace mooncake
