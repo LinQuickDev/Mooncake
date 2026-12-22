@@ -8,7 +8,7 @@
 |---|---|---|---|
 | 性能（第 4 节） | 对比 URMA 和 OBMM 的吞吐、延迟、CPU 占用 | `ub_backend_bench` | 不需要 |
 | 功能（第 5 节） | 读写校验、设备独占 | `store_kv_bench.py` | 需要 |
-| 故障（第 6 节） | 重启、unexport、断电时 B 不崩、数据不错 | `store_kv_bench.py` | 需要 |
+| 故障（第 6 节） | 重启、unexport、断电时 B 不崩、数据不错 | `ub_backend_bench`；F3 另用 `store_kv_bench.py` | 仅 F3b 需要 |
 
 建议顺序：单测 → 性能 → 功能 → 故障。故障测试可能让内核崩溃，放最后。
 
@@ -28,7 +28,7 @@
 检查清单：
 
 - [ ] A、B 各有一个已导出的 OBMM 设备，B 上有 A 设备的镜像。程序不会创建设备。
-- [ ] 性能测试时 A 的导出设备大于 1 GiB；功能和故障测试时大于 1.25 GiB。都要留余量，设备前 4 KiB 被程序占用。
+- [ ] A 的导出设备大于 1 GiB，并留余量，设备前 4 KiB 被程序占用。Store 的 local buffer 在普通内存里，不占导出设备。
 - [ ] 当前用户对这些设备有读写权限。
 - [ ] 导出设备没有被其他进程占用。一个导出设备同一时间只能给一个进程用。
 - [ ] B 机有 2 GiB 以上空闲内存。
@@ -184,23 +184,50 @@ run() {
 
 ## 6. 故障测试
 
-> **可能导致内核崩溃。** 只用能随时重启、没有别人在用的机器，并先保存好前面的结果。F5 建议把 `mooncake_master` 放到第三台机器，否则它会和 A 一起断电；此时要把 `holder.py` 和 `run` 里的 metadata、master 地址改成第三台机器的 IP。
+> **可能导致内核崩溃，A、B 两台都有风险。** 只用能随时重启、没有别人在用的机器，并先保存好前面的结果。
 
-每项都先在 B 上启动负载，跑起来后再制造故障：
+### 6.1 传输过程中制造故障（F3a、F4、F5）
+
+用压测程序持续读写，保证故障发生时 B 正在访问 A 的内存，不需要 master。先停掉第 5 节的程序。
+
+```bash
+# A 机：按 4.2 节启动 OBMM 的 target，记下 segment 和进程号
+pgrep -f ub_backend_bench
+
+# B 机：环境变量同 4.2 节。读、写各做一遍，把 read 换成 write
+./ub_backend_bench --local_server_name=<B_IP>:12002 --target_server=<A打印的segment> \
+  --ops=read --sizes=1048576 --threads=8 --batches=1 --seconds=120 > fault.log 2>&1
+echo "exit=$?"
+```
+
+B 启动约 10 秒后，在 A 上制造故障。每做完一项都要重新启动 A 的 target，并用新的 segment。
+
+| # | 场景 | 在 A 上操作 | 期望 |
+|---|---|---|---|
+| F3a | 重启 | `kill -9` 掉 target，再用原命令启动 | B 打印 `FAIL`，`exit=1` |
+| F4 | unexport | `kill -9` 掉 target，马上执行 `obmm_unexport` | B 打印 `FAIL`，`exit=1` |
+| F5 | 断电 | 直接断电 | B 打印 `FAIL`，`exit=1` |
+
+| B 的结果 | 含义 |
+|---|---|
+| `exit=1` 且有 `FAIL` | 通过：传输报失败，进程没有崩 |
+| `exit=135` | 不通过：被 SIGBUS 杀掉，保护没有生效 |
+| `exit=0` | 没测到：故障没有影响传输，确认操作时间后重做 |
+| 卡住超过 3 分钟 | 不通过：记录现象，用 `gdb -p <进程号> -batch -ex "thread apply all bt"` 保存堆栈 |
+| B 机死机或重启 | 内核崩溃：保存 `dmesg` 或 kdump，这本身就是需要的结论 |
+
+- 只 kill、还没重启或 unexport 时，B 可能继续正常读写。这不算错，因为设备内存还在。
+- 如果 `obmm_unexport` 因为设备正在使用而被拒绝，记下返回的错误，这也是有用的结论。
+
+### 6.2 重启后的数据校验（F3b）
+
+压测程序计时阶段不校验数据，所以重启场景要再用 Store 验证一次。按第 5 节启动 A，然后在 B 上执行：
 
 ```bash
 run --scenario mixed_rw --runtime 180 --verify --nr-objects 256 --write-objects 100000
 ```
 
-| # | 场景 | 在 A 上操作 | 期望 |
-|---|---|---|---|
-| F3 | 重启 | `kill -9` 掉 `holder.py`，再用原命令启动 | 可以有请求失败，但**校验失败必须为 0**；B 不崩；之后新写入能恢复 |
-| F4 | unexport | `kill -9` 掉 `holder.py`，再执行 `obmm_unexport` | B 不崩，请求报失败 |
-| F5 | 断电 | 直接断电 | B 不崩，请求报失败 |
-
-- F3 中只 kill、还没重启时，B 可能仍能读到旧数据。这不算错，因为设备内存还在。
-- `exit=135` 或 `-7` 表示进程被 SIGBUS 杀掉，说明保护没有生效。
-- 内核 panic 在用户态无法拦截。如果发生，请记录现象和 `dmesg`，这本身就是需要的结论。
+跑起来后，在 A 上 `kill -9` 掉 `holder.py`，再用原命令启动。期望：可以有请求失败，但**校验失败必须为 0**；B 不崩；之后新写入能恢复。`exit=135` 或 `-7` 表示被 SIGBUS 杀掉。
 
 ## 7. 常见报错
 
@@ -234,14 +261,15 @@ run --scenario mixed_rw --runtime 180 --verify --nr-objects 256 --write-objects 
 | 性能：OBMM `COPY_THREADS=1` | | |
 | F1 基本读写 | | |
 | F2 抢占设备 | | |
-| F3 重启 | | |
-| F4 unexport | | |
-| F5 断电 | | |
+| F3a 传输中重启（读 / 写） | | |
+| F3b 重启后数据校验 | | |
+| F4 传输中 unexport（读 / 写） | | |
+| F5 传输中断电（读 / 写） | | |
 
 需要收集：
 
 - `urma.csv`、`obmm.csv`、`obmm_ct1.csv` 和对应的 `.log`
-- F1～F5 的终端输出，包括 `exit=` 的值，以及 B 端含 `ObmmContext` 的日志
+- F1～F5 的终端输出，包括 `exit=` 的值，以及 `fault.log`（每项另存，避免覆盖）和 B 端含 `ObmmContext` 的日志
 - F4、F5 两台机器的 `dmesg`
 
 ## 9. 测完之后
