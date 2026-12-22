@@ -669,6 +669,12 @@ if(USE_UB)
   target_include_directories(ub_obmm_unit_test PRIVATE ${urma_INCLUDE_DIR})
   add_test(NAME ub_obmm_unit_test COMMAND ub_obmm_unit_test)
 
+  # URMA vs OBMM benchmark. Needs two processes, so it is not a ctest.
+  add_executable(ub_backend_bench ${WORKSPACE}/ub_backend_bench.cpp)
+  target_link_libraries(ub_backend_bench PUBLIC transfer_engine gflags::gflags
+                                                glog::glog pthread)
+  target_include_directories(ub_backend_bench PRIVATE ${urma_INCLUDE_DIR})
+
   # Device identity when a UB device fails to initialize (#6053). The end-to-end
   # case needs the mock URMA device, so skip it when linking real liburma.
   if(NOT URMA_LIBRARY)
