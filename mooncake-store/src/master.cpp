@@ -487,6 +487,11 @@ DEFINE_bool(weight_management_oplog_capability_confirmed, false,
             "and lease entry types before enabling weight mutations");
 DEFINE_bool(enable_oplog_snapshot, false,
             "Enable standby batch OpLog snapshot production");
+DEFINE_bool(
+    enable_oplog_pruning, false,
+    "Enable per-master OpLog deletion after verified snapshot retention");
+DEFINE_string(oplog_deployment_mode, "multi",
+              "OpLog snapshot deployment mode: multi (default) or single");
 DEFINE_uint64(weight_import_idle_timeout_ms, 5 * 60 * 1000,
               "Abort managed weight imports after this many milliseconds "
               "without accepted member writes");
@@ -840,6 +845,12 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetBool("enable_oplog_snapshot",
                            &master_config.enable_oplog_snapshot,
                            FLAGS_enable_oplog_snapshot);
+    default_config.GetBool("enable_oplog_pruning",
+                           &master_config.enable_oplog_pruning,
+                           FLAGS_enable_oplog_pruning);
+    default_config.GetString("oplog_deployment_mode",
+                             &master_config.oplog_deployment_mode,
+                             FLAGS_oplog_deployment_mode);
     default_config.GetUInt64("weight_import_idle_timeout_ms",
                              &master_config.weight_import_idle_timeout_ms,
                              FLAGS_weight_import_idle_timeout_ms);
@@ -1430,6 +1441,16 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.enable_oplog_snapshot = FLAGS_enable_oplog_snapshot;
     }
+    if ((google::GetCommandLineFlagInfo("enable_oplog_pruning", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.enable_oplog_pruning = FLAGS_enable_oplog_pruning;
+    }
+    if ((google::GetCommandLineFlagInfo("oplog_deployment_mode", &info) &&
+         !info.is_default) ||
+        !conf_set) {
+        master_config.oplog_deployment_mode = FLAGS_oplog_deployment_mode;
+    }
     if ((google::GetCommandLineFlagInfo("weight_import_idle_timeout_ms",
                                         &info) &&
          !info.is_default) ||
@@ -1733,8 +1754,8 @@ BuildVSegmentAutoPlanPolicy(const mooncake::MasterConfig& config) {
               << policy.member_count << ", stripe_size=" << policy.stripe_size
               << ", member_extent_size=" << policy.member_extent_size
               << ", reserved_ratio=" << policy.reserved_ratio
-              << ", initial_vsegment_count="
-              << policy.initial_vsegment_count << ", required_medium="
+              << ", initial_vsegment_count=" << policy.initial_vsegment_count
+              << ", required_medium="
               << (policy.required_medium.empty() ? "auto"
                                                  : policy.required_medium)
               << ", io_alignment=" << policy.io_alignment;
@@ -2015,6 +2036,8 @@ int main(int argc, char* argv[]) {
         << ", weight_management_oplog_capability_confirmed="
         << master_config.weight_management_oplog_capability_confirmed
         << ", enable_oplog_snapshot=" << master_config.enable_oplog_snapshot
+        << ", enable_oplog_pruning=" << master_config.enable_oplog_pruning
+        << ", oplog_deployment_mode=" << master_config.oplog_deployment_mode
         << ", snapshot_chunk_object_count="
         << master_config.snapshot_chunk_object_count
         << ", enable_offload=" << master_config.enable_offload

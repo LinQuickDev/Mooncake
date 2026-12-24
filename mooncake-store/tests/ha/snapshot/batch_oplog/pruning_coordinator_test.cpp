@@ -25,8 +25,9 @@ namespace mooncake::test {
 namespace {
 class FakeBackend final : public HaKvBackend {
    public:
-    ErrorCode DeleteRange(std::string_view, std::string_view) override {
+    ErrorCode DeleteRange(std::string_view, std::string_view end) override {
         ++delete_count;
+        last_delete_end = std::string(end);
         EXPECT_TRUE(values.contains(
             ha::BuildBatchOpLogSnapshotCompactionFloorKey("cluster")));
         if (before_delete) before_delete();
@@ -93,6 +94,7 @@ class FakeBackend final : public HaKvBackend {
     }
 
     size_t delete_count{0};
+    std::string last_delete_end;
     ErrorCode delete_error{ErrorCode::OK};
     std::function<void()> before_delete;
     std::function<void()> after_txn;
@@ -258,6 +260,39 @@ class PruningTest : public ::testing::Test {
                                          "snapshots"};
     std::string latest, fallback;
 };
+
+TEST_F(PruningTest, BoundedRoundsAdvanceFloorAndDeleteRangeIndependently) {
+    ASSERT_EQ(ErrorCode::OK, pruning.Run(*lease, {}, UINT64_MAX, {}, true, 4));
+    EXPECT_EQ("4", backend.values.at(floor_key));
+    EXPECT_EQ(BuildBatchRecordKey("cluster", 5), backend.last_delete_end);
+    ASSERT_EQ(ErrorCode::OK, pruning.Run(*lease, {}, UINT64_MAX, {}, true, 4));
+    EXPECT_EQ("8", backend.values.at(floor_key));
+    EXPECT_EQ(BuildBatchRecordKey("cluster", 9), backend.last_delete_end);
+    EXPECT_EQ(2u, backend.delete_count);
+}
+
+TEST_F(PruningTest, RetainedCopyPublishesDescriptorAfterArtifactValidation) {
+    RecordingObjectStore peer;
+    const auto corrupt_chunk =
+        ha::BuildBatchOpLogSnapshotObjectChunkKey("snapshots", "20-101", 0);
+    const auto descriptor =
+        ha::BuildBatchOpLogSnapshotDescriptorKey("snapshots", "20-101");
+    const auto valid = store.objects.at(corrupt_chunk);
+    store.objects[corrupt_chunk] = {'x'};
+    auto active = [] { return false; };
+    EXPECT_FALSE(
+        RetainBatchOpLogSnapshot(store, peer, "snapshots", latest, active));
+    EXPECT_FALSE(peer.objects.contains(descriptor));
+    store.objects[corrupt_chunk] = valid;
+    ASSERT_TRUE(
+        RetainBatchOpLogSnapshot(store, peer, "snapshots", latest, active));
+    ASSERT_TRUE(peer.objects.contains(corrupt_chunk));
+    ASSERT_TRUE(peer.objects.contains(descriptor));
+    EXPECT_EQ(peer.objects.at(corrupt_chunk), valid);
+    EXPECT_EQ(peer.objects.at(descriptor), store.objects.at(descriptor));
+    EXPECT_TRUE(
+        RetainBatchOpLogSnapshot(peer, peer, "snapshots", latest, active));
+}
 
 TEST_F(PruningTest, MissingWeightArtifactDoesNotAdvanceFloorOrDeleteLog) {
     latest = AddSnapshot(store, 20, 101, true);

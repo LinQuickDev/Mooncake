@@ -219,6 +219,16 @@ class MasterService {
     // streams with enable_oplog_snapshot=true.
     void StartStreamSnapshotCompactor();
     void StopStreamSnapshotCompactor();
+    tl::expected<SnapshotObjectSlice, ErrorCode> ReadStreamSnapshot(
+        const std::string& cluster, const std::string& source_id,
+        const std::string& key, uint64_t offset, uint64_t length);
+    tl::expected<bool, ErrorCode> RetainStreamSnapshots(
+        const std::string& cluster, const std::string& source_id,
+        const std::string& token, const std::string& latest,
+        const std::string& fallback);
+    bool ReplicateStreamSnapshotPair(const std::string& token,
+                                     const std::string& latest,
+                                     const std::string& fallback);
     // CVM slot ownership publishing. The CvmController now lives in the HA
     // supervisor so membership keeps running even while this node is a
     // standby; the supervisor injects the lease id it granted and drives the
@@ -2269,11 +2279,13 @@ class MasterService {
 
         // Erases the held object and everything keyed to it; the key stays
         // held, so the caller may publish a replacement under it.
-        ErrorCode Erase(const std::vector<std::string>& previous_media_hint = {}) {
+        ErrorCode Erase(
+            const std::vector<std::string>& previous_media_hint = {}) {
             return Erase(EraseMode::kFull, previous_media_hint);
         }
-        ErrorCode Erase(EraseMode erase_mode,
-                        const std::vector<std::string>& previous_media_hint = {}) {
+        ErrorCode Erase(
+            EraseMode erase_mode,
+            const std::vector<std::string>& previous_media_hint = {}) {
             return service_->EraseMetadata(*ns_, *guard_, erase_mode,
                                            previous_media_hint);
         }
@@ -2536,6 +2548,8 @@ class MasterService {
     const uint32_t oplog_batch_max_entries_;
     const uint64_t restore_repair_durable_timeout_ms_;
     const bool enable_oplog_snapshot_;
+    const bool enable_oplog_pruning_;
+    const std::string oplog_deployment_mode_;
     const size_t snapshot_chunk_object_count_;
     const uint64_t snapshot_interval_seconds_;
     const std::string snapshot_object_store_type_;
@@ -3239,7 +3253,7 @@ class MasterService {
     std::unique_ptr<OrderedOpLogWriter> ordered_oplog_writer_;
     BatchOpLogWriterFactory batch_oplog_writer_factory_;
     std::mutex stream_snapshot_compactor_mutex_;
-    std::unique_ptr<SnapshotObjectStore> stream_snapshot_object_store_;
+    std::shared_ptr<SnapshotObjectStore> stream_snapshot_object_store_;
     std::unique_ptr<BatchOpLogStreamCompactor> stream_snapshot_compactor_;
     std::shared_ptr<SnapshotObjectStore> snapshot_object_store_for_testing_;
     std::shared_ptr<SnapshotVersionGuard> stream_snapshot_guard_ =

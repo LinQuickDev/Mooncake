@@ -64,9 +64,12 @@
 #include "ha/oplog/oplog_batch_standby_reader.h"
 #include "hot_standby_service.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
+#include "ha/snapshot/batch_oplog/batch_oplog_pruning_coordinator.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_stream_compactor.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
 #include "ha/snapshot/batch_oplog/snapshot_file_lock.h"
+#include "ha/snapshot/object/backends/local/local_file_snapshot_object_store.h"
+#include "ha/snapshot/object/peer_snapshot_object_store.h"
 #include "ha/snapshot/object/snapshot_object_store.h"
 #include "types.h"
 #include "common/zstd_util.h"
@@ -98,6 +101,13 @@ uint64_t SaturatingMultiply(uint64_t lhs, uint64_t rhs) {
         return std::numeric_limits<uint64_t>::max();
     }
     return lhs * rhs;
+}
+
+std::string_view SnapshotPeerHost(const cvm::MasterRegistration& member) {
+    const auto colon = member.address.rfind(':');
+    return colon == std::string::npos
+               ? std::string_view{}
+               : std::string_view(member.address).substr(0, colon);
 }
 
 // Decides whether PutStart may proceed with the replicas that were
@@ -625,6 +635,8 @@ MasterService::MasterService(const MasterServiceConfig& config)
       restore_repair_durable_timeout_ms_(
           config.restore_repair_durable_timeout_ms),
       enable_oplog_snapshot_(config.enable_oplog_snapshot),
+      enable_oplog_pruning_(config.enable_oplog_pruning),
+      oplog_deployment_mode_(config.oplog_deployment_mode),
       snapshot_chunk_object_count_(config.snapshot_chunk_object_count),
       snapshot_interval_seconds_(config.snapshot_interval_seconds),
       snapshot_object_store_type_(config.snapshot_object_store_type),
@@ -4378,11 +4390,11 @@ void MasterService::EvictStaleGenerationForHost(const Segment& incoming,
                     local_ssd_manager_.GetClientSegmentName(cid);
                 if (registered_name && !registered_name->empty() &&
                     *registered_name != incoming.name) {
-                    LOG(WARNING) << "client_id=" << cid
-                                 << ", host_id=" << incoming.host_id
-                                 << ", registered_segment_name="
-                                 << *registered_name
-                                 << ", action=skip_stale_ld_cotenant";
+                    LOG(WARNING)
+                        << "client_id=" << cid
+                        << ", host_id=" << incoming.host_id
+                        << ", registered_segment_name=" << *registered_name
+                        << ", action=skip_stale_ld_cotenant";
                     continue;
                 }
                 const auto reported_capacity =
@@ -5085,6 +5097,12 @@ void MasterService::StartStreamSnapshotCompactor() {
         !batch_oplog_kv_backend_ || snapshot_chunk_object_count_ == 0) {
         return;
     }
+    if (oplog_deployment_mode_ != "multi" &&
+        oplog_deployment_mode_ != "single") {
+        LOG(ERROR) << "Invalid OpLog deployment mode: "
+                   << oplog_deployment_mode_;
+        return;
+    }
     std::lock_guard<std::mutex> lock(stream_snapshot_compactor_mutex_);
     if (stream_snapshot_compactor_) {
         return;
@@ -5096,16 +5114,34 @@ void MasterService::StartStreamSnapshotCompactor() {
         gc_opts.enabled = enable_stream_snapshot_gc_;
         gc_opts.max_prefixes_per_round = stream_snapshot_gc_max_prefixes_;
         gc_opts.version_guard = stream_snapshot_guard_;
+        BatchOpLogStreamCompactorReplicationOptions replication_opts;
+        replication_opts.required = oplog_deployment_mode_ == "multi";
+        replication_opts.retain = [this](std::string_view token,
+                                         std::string_view latest,
+                                         std::string_view fallback) {
+            return ReplicateStreamSnapshotPair(
+                std::string(token), std::string(latest), std::string(fallback));
+        };
+        BatchOpLogStreamCompactorPruningOptions pruning_opts;
+        pruning_opts.enabled = enable_oplog_pruning_;
         auto compactor = std::make_unique<BatchOpLogStreamCompactor>(
             *batch_oplog_kv_backend_, *store, cluster_id_, master_id_,
             snapshot_interval_seconds_, snapshot_chunk_object_count_,
-            BatchOpLogStreamCompactor::LeaseFactory{}, gc_opts);
+            BatchOpLogStreamCompactor::LeaseFactory{}, gc_opts,
+            BatchOpLogStreamCompactorResourceOptions{}, replication_opts,
+            pruning_opts);
         compactor->Start();
         stream_snapshot_object_store_ = std::move(store);
         stream_snapshot_compactor_ = std::move(compactor);
         LOG(INFO) << "Started per-stream OpLog snapshot compactor: master_id="
                   << master_id_
-                  << ", interval_sec=" << snapshot_interval_seconds_;
+                  << ", interval_sec=" << snapshot_interval_seconds_
+                  << ", deployment_mode=" << oplog_deployment_mode_
+                  << ", pruning=" << enable_oplog_pruning_;
+        if (oplog_deployment_mode_ == "single" && enable_oplog_pruning_) {
+            LOG(WARNING) << "Single-host OpLog pruning is enabled: host or "
+                            "disk loss makes pruned metadata unrecoverable";
+        }
     } catch (const std::exception& e) {
         LOG(WARNING) << "Failed to start stream snapshot compactor: "
                      << e.what();
@@ -5117,7 +5153,7 @@ void MasterService::StartStreamSnapshotCompactor() {
 
 void MasterService::StopStreamSnapshotCompactor() {
     std::unique_ptr<BatchOpLogStreamCompactor> compactor;
-    std::unique_ptr<SnapshotObjectStore> store;
+    std::shared_ptr<SnapshotObjectStore> store;
     {
         std::lock_guard<std::mutex> lock(stream_snapshot_compactor_mutex_);
         compactor = std::move(stream_snapshot_compactor_);
@@ -5128,6 +5164,145 @@ void MasterService::StopStreamSnapshotCompactor() {
         compactor.reset();
     }
     store.reset();
+}
+
+tl::expected<SnapshotObjectSlice, ErrorCode> MasterService::ReadStreamSnapshot(
+    const std::string& cluster, const std::string& source_id,
+    const std::string& key, uint64_t offset, uint64_t length) {
+    const std::string root =
+        ha::BuildBatchOpLogSnapshotRoot(cluster, source_id);
+    const std::string prefix = root + "/batch-oplog/";
+    if (cluster != cluster_id_ || source_id.empty() || root.empty() ||
+        length > kSnapshotPeerReadBytes || !key.starts_with(prefix)) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    std::shared_ptr<SnapshotObjectStore> store;
+    {
+        std::lock_guard<std::mutex> lock(stream_snapshot_compactor_mutex_);
+        store = stream_snapshot_object_store_
+                    ? stream_snapshot_object_store_
+                    : snapshot_object_store_for_testing_;
+    }
+    auto* local = dynamic_cast<LocalFileSnapshotObjectStore*>(store.get());
+    if (!local) return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+    auto read = local->ReadSlice(key, offset, length);
+    if (!read) {
+        return tl::make_unexpected(local->IsNotFoundError(read.error())
+                                       ? ErrorCode::OBJECT_NOT_FOUND
+                                       : ErrorCode::INTERNAL_ERROR);
+    }
+    return std::move(*read);
+}
+
+tl::expected<bool, ErrorCode> MasterService::RetainStreamSnapshots(
+    const std::string& cluster, const std::string& source_id,
+    const std::string& token, const std::string& latest,
+    const std::string& fallback) {
+#ifndef STORE_USE_ETCD
+    (void)cluster;
+    (void)source_id;
+    (void)token;
+    (void)latest;
+    (void)fallback;
+    return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
+#else
+    if (cluster != cluster_id_ || source_id.empty() || token.empty() ||
+        source_id == master_id_ || latest.empty()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    std::shared_ptr<SnapshotObjectStore> store;
+    {
+        std::lock_guard<std::mutex> lock(stream_snapshot_compactor_mutex_);
+        store = stream_snapshot_object_store_
+                    ? stream_snapshot_object_store_
+                    : snapshot_object_store_for_testing_;
+    }
+    if (!store) return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
+
+    const std::string root =
+        ha::BuildBatchOpLogSnapshotRoot(cluster, source_id);
+    const std::string lock =
+        ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster, source_id);
+    EtcdHaKvBackend backend;
+    const auto lease_held = [&] {
+        std::string current;
+        return backend.Get(lock, current) == ErrorCode::OK && current == token;
+    };
+    const auto current_pointer = [&](const std::string& key,
+                                     const std::string& expected) {
+        std::string current;
+        const auto error = backend.Get(key, current);
+        return expected.empty() ? error == ErrorCode::ETCD_KEY_NOT_EXIST
+                                : error == ErrorCode::OK && current == expected;
+    };
+    if (!lease_held() ||
+        !current_pointer(
+            ha::BuildBatchOpLogSnapshotLatestKey(cluster, source_id), latest) ||
+        !current_pointer(
+            ha::BuildBatchOpLogSnapshotFallbackKey(cluster, source_id),
+            fallback)) {
+        return tl::make_unexpected(ErrorCode::ETCD_TRANSACTION_FAIL);
+    }
+
+    cvm::InterMasterRpcClient rpc;
+    std::vector<cvm::MasterRegistration> members;
+    ViewVersionId revision = 0;
+    const auto error =
+        cvm::EtcdViewStore::LoadAllMasters(cluster, members, revision);
+    if (error != ErrorCode::OK) return tl::make_unexpected(error);
+    rpc.UpdateMembers(members);
+    if (!rpc.ResolveAddress(source_id)) {
+        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+    }
+    PeerSnapshotObjectStore peer(rpc, source_id, cluster, source_id);
+    const auto cancelled = [&] { return !lease_held(); };
+    const auto retain = [&](const std::string& pointer) {
+        return pointer.empty() ||
+               RetainBatchOpLogSnapshot(*store, *store, root, pointer,
+                                        cancelled) ||
+               RetainBatchOpLogSnapshot(peer, *store, root, pointer, cancelled);
+    };
+    if (!retain(latest) || !retain(fallback) || cancelled()) {
+        return tl::make_unexpected(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
+    }
+    return true;
+#endif
+}
+
+bool MasterService::ReplicateStreamSnapshotPair(const std::string& token,
+                                                const std::string& latest,
+                                                const std::string& fallback) {
+    if (!inter_master_rpc_) return false;
+    auto members = inter_master_rpc_->GetMembers();
+    const auto self =
+        std::find_if(members.begin(), members.end(),
+                     [&](const auto& m) { return m.master_id == master_id_; });
+    if (self == members.end()) return false;
+    const std::string self_host(SnapshotPeerHost(*self));
+    if (self_host.empty()) return false;
+    std::sort(members.begin(), members.end(), [](const auto& a, const auto& b) {
+        return a.master_id < b.master_id;
+    });
+    for (const auto& member : members) {
+        const auto host = SnapshotPeerHost(member);
+        if (member.master_id == master_id_ || host.empty() ||
+            host == self_host) {
+            continue;
+        }
+        const auto retained = inter_master_rpc_->RetainStreamSnapshots(
+            member.master_id, cluster_id_, master_id_, token, latest, fallback);
+        if (retained && *retained) {
+            LOG(INFO) << "Replicated stream snapshots: source=" << master_id_
+                      << ", peer=" << member.master_id;
+            return true;
+        }
+        if (!retained) {
+            LOG(WARNING) << "Stream snapshot replication failed: source="
+                         << master_id_ << ", peer=" << member.master_id
+                         << ", err=" << toString(retained.error());
+        }
+    }
+    return false;
 }
 
 TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
@@ -6479,7 +6654,8 @@ ErrorCode MasterService::EraseMetadata(
         for (const auto& replica : metadata.GetAllReplicas()) {
             if (!replica.is_vsegment_replica()) continue;
             const auto result = vsegment_service_->ReleaseObject(
-                replica.get_vsegment_descriptor(), tenant_id.MakeScopedKey(key));
+                replica.get_vsegment_descriptor(),
+                tenant_id.MakeScopedKey(key));
             if (result != ErrorCode::OK) {
                 LOG(ERROR) << "Failed to release vsegment allocation, key="
                            << key << ", error=" << toString(result);
@@ -8048,9 +8224,9 @@ tl::expected<void, ErrorCode> MasterService::MaterializeReplayedState(
         /*skip_existing_objects=*/true);
     if (!result) {
         LOG(ERROR) << "OpLog replay materialization failed: objects="
-                   << objects_to_install->size() << ", segments="
-                   << segments.size() << ", vsegment_partitions="
-                   << vsegment_partitions.size()
+                   << objects_to_install->size()
+                   << ", segments=" << segments.size()
+                   << ", vsegment_partitions=" << vsegment_partitions.size()
                    << ", err=" << toString(result.error());
         return result;
     }
@@ -9634,8 +9810,7 @@ auto MasterService::AllocateReplicas(const std::string& key,
         }
         auto allocation_result = allocation_strategy_->Allocate(
             allocator_snapshot, value_length, config.replica_num,
-            preferred_segments, excluded_invalid_segments,
-            ReplicaType::MEMORY);
+            preferred_segments, excluded_invalid_segments, ReplicaType::MEMORY);
 
         // Only failed or short allocations need this eviction hint. Count on
         // the retained snapshot after releasing the segment read lock.
@@ -10363,7 +10538,8 @@ auto MasterService::PutEndInternal(const UUID& client_id,
             vsegment_commit_error = vsegment_service_->CommitPutOwned(
                 descriptor, effective_id,
                 object_id.tenant_id.MakeScopedKey(key), &vsegment_commits);
-            if (vsegment_commit_error == ErrorCode::TASK_PENDING_LIMIT_EXCEEDED &&
+            if (vsegment_commit_error ==
+                    ErrorCode::TASK_PENDING_LIMIT_EXCEEDED &&
                 vsegment_commits.Flush() == ErrorCode::OK) {
                 vsegment_commit_error = vsegment_service_->CommitPutOwned(
                     descriptor, effective_id,
@@ -11286,10 +11462,9 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                             const std::string deferred_allocation_id =
                                 allocation_id + "#deferred#" +
                                 UuidToString(generate_uuid());
-                            const auto rekeyed =
-                                vsegment_service_->RekeyObject(
-                                    descriptor, allocation_id,
-                                    deferred_allocation_id);
+                            const auto rekeyed = vsegment_service_->RekeyObject(
+                                descriptor, allocation_id,
+                                deferred_allocation_id);
                             if (rekeyed == ErrorCode::OK ||
                                 rekeyed == ErrorCode::OBJECT_NOT_FOUND) {
                                 // NOT_FOUND: the old allocation is already
@@ -11327,8 +11502,7 @@ auto MasterService::UpsertStart(const UUID& client_id, const std::string& key,
                                                      release_at);
                     if (!deferred_vsegments.empty()) {
                         discarded_replicas_.back().DeferVSegmentRelease(
-                            vsegment_service_,
-                            std::move(deferred_vsegments));
+                            vsegment_service_, std::move(deferred_vsegments));
                     }
                 }
                 // The replacement is published under this same lock, so no
@@ -13314,8 +13488,8 @@ auto MasterService::MountLocalDiskSegment(const UUID& client_id,
                 if (segment_access.GetClientSegments(client_id, segments) ==
                         ErrorCode::OK &&
                     !segments.empty()) {
-                    local_ssd_manager_.SetClientSegmentName(client_id,
-                                                            segments.front().name);
+                    local_ssd_manager_.SetClientSegmentName(
+                        client_id, segments.front().name);
                 }
             }
             return err == ErrorCode::OK ||
@@ -13533,8 +13707,7 @@ void MasterService::EnqueueRemoveTasks(const std::vector<UUID>& holder_ids,
         const auto err = local_ssd_manager_.EnqueueRemoved(holder_id, task);
         if (err != ErrorCode::OK && err != ErrorCode::SEGMENT_NOT_FOUND &&
             err != ErrorCode::OBJECT_ALREADY_EXISTS) {
-            LOG(ERROR) << "client_id=" << holder_id
-                       << ", key=" << task.key
+            LOG(ERROR) << "client_id=" << holder_id << ", key=" << task.key
                        << ", action=enqueue_remove_task_failed"
                        << ", error=" << toString(err);
         }
@@ -15304,8 +15477,8 @@ MasterService::DiscardedReplicas::ReleaseDeferredVSegments() {
     auto service = std::move(deferred_vsegment_service_);
     auto deferred = std::move(deferred_vsegments_);
     for (auto& entry : deferred) {
-        const auto error = service->ReleaseObject(entry.descriptor,
-                                                   entry.allocation_id);
+        const auto error =
+            service->ReleaseObject(entry.descriptor, entry.allocation_id);
         if (error == ErrorCode::OK) continue;
         LOG(ERROR) << "Failed to release deferred vsegment replica, "
                       "allocation_id="
@@ -15369,8 +15542,7 @@ uint64_t MasterService::ReleaseExpiredDiscardedReplicas(
         }
         for (auto& failed : it->ReleaseDeferredVSegments()) {
             deferred_vsegment_retries_.push_back(
-                {std::move(failed),
-                 now + put_start_release_timeout_sec_});
+                {std::move(failed), now + put_start_release_timeout_sec_});
         }
         if (it->memSize() > 0) {
             released_cnt++;
@@ -15594,8 +15766,7 @@ void MasterService::BatchEvict(double evict_ratio_target,
         metrics.inc_eviction_fail();
         metrics.inc_mem_eviction_fail();
     }
-
-    }
+}
 
 void MasterService::NoFBatchEvict(double evict_ratio_target,
                                   double evict_ratio_lowerbound) {
@@ -15877,7 +16048,7 @@ void MasterService::ClientMonitorFunc() {
             }
         }
 
-                std::this_thread::sleep_for(
+        std::this_thread::sleep_for(
             std::chrono::milliseconds(kClientMonitorSleepMs));
     }
 }
@@ -17877,8 +18048,8 @@ tl::expected<bool, ErrorCode> MasterService::TrySelfRecoverFromOpLog() {
                    << " master_id=" << master_id_ << ", err=" << toString(err);
         return tl::make_unexpected(err);
     }
-    if (stream_present &&
-        (!objects.empty() || !segments.empty() || !vsegment_partitions.empty())) {
+    if (stream_present && (!objects.empty() || !segments.empty() ||
+                           !vsegment_partitions.empty())) {
         LOG(INFO) << "self oplog replay: restoring recovered state, master_id="
                   << master_id_ << ", objects=" << objects.size()
                   << ", segments=" << segments.size()
@@ -17887,8 +18058,8 @@ tl::expected<bool, ErrorCode> MasterService::TrySelfRecoverFromOpLog() {
             MaterializeReplayedState(objects, segments, vsegment_partitions);
         if (!materialized) {
             LOG(ERROR) << "self oplog replay materialization failed, master_id="
-                       << master_id_ << ", err="
-                       << toString(materialized.error());
+                       << master_id_
+                       << ", err=" << toString(materialized.error());
             return tl::make_unexpected(materialized.error());
         }
     }
@@ -17898,8 +18069,8 @@ tl::expected<bool, ErrorCode> MasterService::TrySelfRecoverFromOpLog() {
         std::lock_guard<std::mutex> lock(oplog_replay_mutex_);
         oplog_replay_finalized_sources_.insert(master_id_);
     }
-    return stream_present &&
-           (!objects.empty() || !segments.empty() || !vsegment_partitions.empty());
+    return stream_present && (!objects.empty() || !segments.empty() ||
+                              !vsegment_partitions.empty());
 }
 
 // 前置条件：仅限 slot 导入屏障期调用（ImportSlotMetadata 在
@@ -17941,8 +18112,8 @@ tl::expected<bool, ErrorCode> MasterService::TryRecoverFromDeadOwnerOpLog(
             MaterializeReplayedState(objects, segments, vsegment_partitions);
         if (!materialized) {
             LOG(WARNING) << "cold takeover materialization failed (will retry):"
-                         << " source=" << source_id << ", err="
-                         << toString(materialized.error());
+                         << " source=" << source_id
+                         << ", err=" << toString(materialized.error());
             return tl::make_unexpected(materialized.error());
         }
     }

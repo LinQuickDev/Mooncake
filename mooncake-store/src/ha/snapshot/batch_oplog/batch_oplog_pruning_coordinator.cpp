@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <limits>
 #include <utility>
 #include <vector>
 
@@ -18,26 +19,35 @@ namespace mooncake {
 namespace {
 
 bool InspectArtifact(SnapshotObjectStore& store, const std::string& key,
-                     uint64_t size, uint32_t crc,
-                     bool require_checksum = false) {
+                     uint64_t size, uint32_t crc, bool require_checksum = false,
+                     SnapshotObjectStore* retained = nullptr) {
     const auto inspection = store.InspectObject(key);
     if (size == 0 || !inspection || inspection->stored_size != size)
         return false;
-    if (inspection->crc32c) return *inspection->crc32c == crc;
+    if (inspection->crc32c && *inspection->crc32c != crc) return false;
     // Ordinary artifacts retain their pre-publication readback policy.
     // Object lifecycle records also need content evidence before log pruning.
-    if (!require_checksum) return true;
+    if (!retained && (!require_checksum || inspection->crc32c)) return true;
     std::vector<uint8_t> bytes;
-    return store.DownloadBuffer(key, bytes) && bytes.size() == size &&
-           Crc32cValue(bytes.data(), bytes.size()) == crc;
+    const auto verify = [&] {
+        return bytes.size() == size &&
+               Crc32cValue(bytes.data(), bytes.size()) == crc;
+    };
+    if (!store.DownloadBuffer(key, bytes) || !verify()) return false;
+    if (!retained || retained == &store) return true;
+    if (!retained->UploadBuffer(key, bytes)) return false;
+    bytes.clear();
+    return retained->DownloadBuffer(key, bytes) && verify();
 }
 
 bool ValidateSnapshot(SnapshotObjectStore& store, const std::string& root,
                       const std::string& pointer,
                       const ha::BatchOpLogSnapshotDescriptor& descriptor,
-                      const std::function<bool()>& cancelled) {
-    if (descriptor.manifest_key !=
-        ha::BuildBatchOpLogSnapshotManifestKey(root, descriptor.snapshot_id))
+                      const std::function<bool()>& cancelled,
+                      SnapshotObjectStore* retained = nullptr) {
+    if (cancelled() ||
+        descriptor.manifest_key != ha::BuildBatchOpLogSnapshotManifestKey(
+                                       root, descriptor.snapshot_id))
         return false;
     std::string bytes;
     const auto descriptor_key =
@@ -60,7 +70,7 @@ bool ValidateSnapshot(SnapshotObjectStore& store, const std::string& root,
                                       root, descriptor.snapshot_id) ||
         !InspectArtifact(store, manifest->segments.key,
                          manifest->segments.stored_size,
-                         manifest->segments.crc32c))
+                         manifest->segments.crc32c, false, retained))
         return false;
     for (size_t i = 0; i < manifest->object_chunks.size(); ++i) {
         if (cancelled()) return false;
@@ -68,7 +78,8 @@ bool ValidateSnapshot(SnapshotObjectStore& store, const std::string& root,
         if (chunk.chunk_index != i ||
             chunk.key != ha::BuildBatchOpLogSnapshotObjectChunkKey(
                              root, descriptor.snapshot_id, i) ||
-            !InspectArtifact(store, chunk.key, chunk.stored_size, chunk.crc32c))
+            !InspectArtifact(store, chunk.key, chunk.stored_size, chunk.crc32c,
+                             false, retained))
             return false;
     }
     if (manifest->object_storage) {
@@ -76,7 +87,7 @@ bool ValidateSnapshot(SnapshotObjectStore& store, const std::string& root,
         if (objects.key != ha::BuildBatchOpLogSnapshotObjectStorageKey(
                                root, descriptor.snapshot_id) ||
             !InspectArtifact(store, objects.key, objects.stored_size,
-                             objects.crc32c, true))
+                             objects.crc32c, true, retained))
             return false;
     }
     if (manifest->weight_metadata) {
@@ -84,7 +95,7 @@ bool ValidateSnapshot(SnapshotObjectStore& store, const std::string& root,
         if (weights.key != ha::BuildBatchOpLogSnapshotWeightMetadataKey(
                                root, descriptor.snapshot_id) ||
             !InspectArtifact(store, weights.key, weights.stored_size,
-                             weights.crc32c))
+                             weights.crc32c, false, retained))
             return false;
     }
     if (manifest->vsegment_partitions) {
@@ -92,34 +103,56 @@ bool ValidateSnapshot(SnapshotObjectStore& store, const std::string& root,
         if (vsegments.key != ha::BuildBatchOpLogSnapshotVSegmentPartitionsKey(
                                  root, descriptor.snapshot_id) ||
             !InspectArtifact(store, vsegments.key, vsegments.stored_size,
-                             vsegments.crc32c))
+                             vsegments.crc32c, false, retained))
             return false;
     }
-    return true;
+    if (cancelled()) return false;
+    if (!retained || retained == &store) return true;
+    std::string read_back;
+    return retained->UploadString(descriptor.manifest_key, bytes) &&
+           retained->DownloadString(descriptor.manifest_key, read_back) &&
+           read_back == bytes && !cancelled() &&
+           retained->UploadString(descriptor_key, pointer) &&
+           retained->DownloadString(descriptor_key, read_back) &&
+           read_back == pointer;
 }
 
 }  // namespace
 
+bool RetainBatchOpLogSnapshot(SnapshotObjectStore& source,
+                              SnapshotObjectStore& local,
+                              const std::string& root,
+                              const std::string& pointer,
+                              const std::function<bool()>& cancelled) {
+    const auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(pointer);
+    return descriptor && ValidateSnapshot(source, root, pointer, *descriptor,
+                                          cancelled, &local);
+}
+
 BatchOpLogPruningCoordinator::BatchOpLogPruningCoordinator(
     HaKvBackend& backend, SnapshotObjectStore& object_store,
-    std::string cluster_id, std::string snapshot_root)
+    std::string cluster_id, std::string snapshot_root, std::string source_id)
     : backend_(backend),
       object_store_(object_store),
       cluster_id_(std::move(cluster_id)),
-      snapshot_root_(std::move(snapshot_root)) {}
+      snapshot_root_(std::move(snapshot_root)),
+      source_id_(std::move(source_id)) {}
 
 ErrorCode BatchOpLogPruningCoordinator::Run(
     const SnapshotMaintenanceLease& lease,
-    const std::function<bool()>& cancelled) {
+    const std::function<bool()>& cancelled, uint64_t max_floor,
+    const std::vector<KvCompare>& fences, bool delete_batches,
+    uint64_t max_batches_per_round) {
     HAMetricManager::SnapshotOperationTimer metric_timer(
         HAMetricManager::SnapshotOperation::Prune);
-    const auto latest_key = ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_);
+    const auto latest_key =
+        ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_, source_id_);
     const auto fallback_key =
-        ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_);
+        ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_, source_id_);
     const auto floor_key =
-        ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster_id_);
+        ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster_id_, source_id_);
     const auto lock_key =
-        ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster_id_);
+        ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster_id_, source_id_);
     if (latest_key.empty() || snapshot_root_.empty() ||
         lease.lock_key() != lock_key || !backend_.SupportsTxn())
         return ErrorCode::INVALID_PARAMS;
@@ -147,9 +180,12 @@ ErrorCode BatchOpLogPruningCoordinator::Run(
         ha::DecodeBatchOpLogSnapshotDescriptor(fallback);
     if (!latest_descriptor || !fallback_descriptor)
         return ErrorCode::INTERNAL_ERROR;
-    const uint64_t candidate = fallback_descriptor->last_included_batch_id;
-    if (latest_descriptor->snapshot_id == fallback_descriptor->snapshot_id ||
-        latest_descriptor->last_included_batch_id <= candidate) {
+    uint64_t candidate =
+        std::min(max_floor, fallback_descriptor->last_included_batch_id);
+    if (candidate == 0 ||
+        latest_descriptor->snapshot_id == fallback_descriptor->snapshot_id ||
+        latest_descriptor->last_included_batch_id <=
+            fallback_descriptor->last_included_batch_id) {
         HAMetricManager::instance().record_snapshot_skip(
             HAMetricManager::SnapshotSkipReason::InvalidPair);
         return metric_timer.Success(ErrorCode::OK);
@@ -178,6 +214,16 @@ ErrorCode BatchOpLogPruningCoordinator::Run(
         }
     }
 
+    if (max_batches_per_round == 0) return metric_timer.Success(ErrorCode::OK);
+    const uint64_t round_ceiling =
+        floor > std::numeric_limits<uint64_t>::max() - max_batches_per_round
+            ? std::numeric_limits<uint64_t>::max()
+            : floor + max_batches_per_round;
+    candidate = std::min(candidate, round_ceiling);
+    if (floor_exists && candidate <= floor) {
+        return metric_timer.Success(ErrorCode::OK);
+    }
+
     if (!ValidateSnapshot(object_store_, snapshot_root_, latest,
                           *latest_descriptor, stopped) ||
         !ValidateSnapshot(object_store_, snapshot_root_, fallback,
@@ -203,6 +249,7 @@ ErrorCode BatchOpLogPruningCoordinator::Run(
                      .kind = floor_exists ? KvCompareKind::kValueEquals
                                           : KvCompareKind::kKeyNotExists,
                      .expected_value = old_floor}};
+    txn.compares.insert(txn.compares.end(), fences.begin(), fences.end());
     txn.puts.push_back({.key = floor_key, .value = std::to_string(candidate)});
     error = backend_.Txn(txn);
     if (error != ErrorCode::OK) return error;
@@ -214,9 +261,11 @@ ErrorCode BatchOpLogPruningCoordinator::Run(
     // Even if the lease is lost now, this range has already been advertised to
     // readers. A crash or failed delete leaves the floor in place; a later
     // successful publication can safely repeat this bounded deletion.
-    if (stopped()) return metric_timer.Success(ErrorCode::OK);
-    const auto delete_error = OpLogBatchStorage(cluster_id_, backend_)
-                                  .DeleteBatchesThrough(candidate);
+    if (!delete_batches || stopped())
+        return metric_timer.Success(ErrorCode::OK);
+    const auto delete_error =
+        OpLogBatchStorage(cluster_id_, backend_, source_id_)
+            .DeleteBatchesThrough(candidate);
     metric_timer.error = static_cast<int64_t>(delete_error);
     return delete_error;
 }

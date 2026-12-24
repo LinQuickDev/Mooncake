@@ -910,6 +910,115 @@ class StreamCompactorTest : public ::testing::Test {
 
 }  // namespace
 
+TEST_F(StreamCompactorTest, RemoteRetentionGatesOldSnapshotGc) {
+    BatchOpLogStreamCompactorGcOptions gc;
+    gc.enabled = true;
+    BatchOpLogStreamCompactorReplicationOptions replication;
+    replication.required = true;
+    size_t calls = 0;
+    std::vector<std::string> fallbacks;
+    replication.retain = [&](std::string_view, std::string_view,
+                             std::string_view fallback) {
+        ++calls;
+        fallbacks.emplace_back(fallback);
+        return calls >= 3;
+    };
+    BatchOpLogStreamCompactor compactor(
+        backend_, *fault_store_, kCluster, kSourceA,
+        /*snapshot_interval_seconds=*/60, /*chunk_object_count=*/2,
+        LeaseFactoryFor(kSourceA, 100), gc, {}, replication);
+    const std::string first_manifest = ha::BuildBatchOpLogSnapshotManifestKey(
+        ha::BuildBatchOpLogSnapshotRoot(kCluster, kSourceA), "1-101");
+    std::string contents;
+
+    AppendBatch(kSourceA, {MakeRemoveEntry("key-1")});
+    EXPECT_EQ(ErrorCode::OK, compactor.RunOnce());
+    EXPECT_TRUE(fault_store_->DownloadString(first_manifest, contents));
+    EXPECT_TRUE(fallbacks.back().empty());
+
+    EXPECT_EQ(ErrorCode::OK, compactor.RunOnce());
+    EXPECT_EQ(2u, calls);
+    EXPECT_TRUE(fault_store_->DownloadString(first_manifest, contents));
+
+    AppendBatch(kSourceA, {MakeRemoveEntry("key-2")});
+    EXPECT_EQ(ErrorCode::OK, compactor.RunOnce());
+    EXPECT_TRUE(fault_store_->DownloadString(first_manifest, contents));
+    ASSERT_TRUE(ha::DecodeBatchOpLogSnapshotDescriptor(fallbacks.back()));
+
+    AppendBatch(kSourceA, {MakeRemoveEntry("key-3")});
+    EXPECT_EQ(ErrorCode::OK, compactor.RunOnce());
+    EXPECT_FALSE(fault_store_->DownloadString(first_manifest, contents));
+    std::string fallback;
+    ASSERT_EQ(
+        ErrorCode::OK,
+        backend_.Get(ha::BuildBatchOpLogSnapshotFallbackKey(kCluster, kSourceA),
+                     fallback));
+    const auto fallback_descriptor =
+        ha::DecodeBatchOpLogSnapshotDescriptor(fallback);
+    ASSERT_TRUE(fallback_descriptor);
+    EXPECT_EQ(2u, fallback_descriptor->last_included_batch_id);
+}
+
+TEST_F(StreamCompactorTest, PruningWaitsForRemoteRetentionAndRetriesWhileIdle) {
+    BatchOpLogStreamCompactorReplicationOptions replication;
+    replication.required = true;
+    bool retain = false;
+    replication.retain = [&](std::string_view, std::string_view,
+                             std::string_view) { return retain; };
+    BatchOpLogStreamCompactorPruningOptions pruning;
+    pruning.enabled = true;
+    pruning.max_batches_per_round = 1;
+    pruning.round_interval = std::chrono::milliseconds(0);
+    BatchOpLogStreamCompactor compactor(
+        backend_, *fault_store_, kCluster, kSourceA,
+        /*snapshot_interval_seconds=*/60, /*chunk_object_count=*/2,
+        LeaseFactoryFor(kSourceA, 100), {}, {}, replication, pruning);
+
+    AppendBatch(kSourceA, {MakeRemoveEntry("key-1")});
+    EXPECT_EQ(ErrorCode::OK, compactor.RunOnce());
+    AppendBatch(kSourceA, {MakeRemoveEntry("key-2")});
+    EXPECT_EQ(ErrorCode::OK, compactor.RunOnce());
+    EXPECT_EQ(2u, backend_.BatchCount(kSourceA));
+    std::string floor;
+    EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST,
+              backend_.Get(ha::BuildBatchOpLogSnapshotCompactionFloorKey(
+                               kCluster, kSourceA),
+                           floor));
+
+    retain = true;
+    EXPECT_EQ(ErrorCode::OK, compactor.RunOnce());
+    EXPECT_EQ(1u, backend_.BatchCount(kSourceA));
+    ASSERT_EQ(ErrorCode::OK,
+              backend_.Get(ha::BuildBatchOpLogSnapshotCompactionFloorKey(
+                               kCluster, kSourceA),
+                           floor));
+    EXPECT_EQ("1", floor);
+}
+
+TEST_F(StreamCompactorTest, SingleHostPruningStartsWithTwoSnapshots) {
+    BatchOpLogStreamCompactorPruningOptions pruning;
+    pruning.enabled = true;
+    pruning.max_batches_per_round = 1;
+    pruning.round_interval = std::chrono::milliseconds(0);
+    BatchOpLogStreamCompactor compactor(
+        backend_, *fault_store_, kCluster, kSourceA,
+        /*snapshot_interval_seconds=*/60, /*chunk_object_count=*/2,
+        LeaseFactoryFor(kSourceA, 100), {}, {}, {}, pruning);
+
+    AppendBatch(kSourceA, {MakeRemoveEntry("key-1")});
+    EXPECT_EQ(ErrorCode::OK, compactor.RunOnce());
+    EXPECT_EQ(1u, backend_.BatchCount(kSourceA));
+    AppendBatch(kSourceA, {MakeRemoveEntry("key-2")});
+    EXPECT_EQ(ErrorCode::OK, compactor.RunOnce());
+    EXPECT_EQ(1u, backend_.BatchCount(kSourceA));
+    std::string floor;
+    ASSERT_EQ(ErrorCode::OK,
+              backend_.Get(ha::BuildBatchOpLogSnapshotCompactionFloorKey(
+                               kCluster, kSourceA),
+                           floor));
+    EXPECT_EQ("1", floor);
+}
+
 TEST_F(StreamCompactorTest, MemoryBudgetSkipsPublicationAndAllowsRetry) {
     AppendBatch(kSourceA, {MakeRemoveEntry("key")});
     BatchOpLogStreamCompactorResourceOptions resources;

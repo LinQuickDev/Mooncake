@@ -2425,8 +2425,7 @@ void WrappedMasterService::SetCvmLeaseId(EtcdLeaseId lease_id) {
     master_service_.SetCvmLeaseId(lease_id);
 }
 
-void WrappedMasterService::SetCvmController(cvm::CvmController *
-                                            controller) {
+void WrappedMasterService::SetCvmController(cvm::CvmController* controller) {
     master_service_.SetCvmController(controller);
 }
 
@@ -2502,14 +2501,13 @@ std::string MasterService::GetVSegmentStorageLogLine() const {
     if (!vsegment_service_) return std::string();
     const auto& metrics = vsegment::VSegmentMetrics::Instance();
     std::ostringstream os;
-    os << "VSegment Storage: "
-       << byte_size_to_string(metrics.allocated_bytes()) << " / "
-       << byte_size_to_string(metrics.total_capacity_bytes()) << " ("
-       << std::fixed << std::setprecision(1)
-       << metrics.used_ratio() * 100.0 << "%), available "
-       << byte_size_to_string(metrics.available_bytes()) << ", formed "
-       << byte_size_to_string(metrics.formed_capacity_bytes()) << ", quota "
-       << byte_size_to_string(metrics.quota_bytes()) << ", segments "
+    os << "VSegment Storage: " << byte_size_to_string(metrics.allocated_bytes())
+       << " / " << byte_size_to_string(metrics.total_capacity_bytes()) << " ("
+       << std::fixed << std::setprecision(1) << metrics.used_ratio() * 100.0
+       << "%), available " << byte_size_to_string(metrics.available_bytes())
+       << ", formed " << byte_size_to_string(metrics.formed_capacity_bytes())
+       << ", quota " << byte_size_to_string(metrics.quota_bytes())
+       << ", segments "
        // Total capacity of the mounted memory segments. quota is the range
        // vsegment may carve out, so it cannot stand in for this value.
        << byte_size_to_string(
@@ -2537,6 +2535,23 @@ WrappedMasterService::InterMasterHandshake() {
             timer.LogRequest("self=", master_service_.master_id());
         },
         [] {}, [] {});
+}
+
+tl::expected<SnapshotObjectSlice, ErrorCode>
+WrappedMasterService::InterMasterReadStreamSnapshot(
+    const std::string& cluster, const std::string& source_id,
+    const std::string& key, uint64_t offset, uint64_t length) {
+    return master_service_.ReadStreamSnapshot(cluster, source_id, key, offset,
+                                              length);
+}
+
+tl::expected<bool, ErrorCode>
+WrappedMasterService::InterMasterRetainStreamSnapshots(
+    const std::string& cluster, const std::string& source_id,
+    const std::string& token, const std::string& latest,
+    const std::string& fallback) {
+    return master_service_.RetainStreamSnapshots(cluster, source_id, token,
+                                                 latest, fallback);
 }
 
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
@@ -2571,13 +2586,12 @@ tl::expected<bool, ErrorCode> WrappedMasterService::InterMasterFreeReplicas(
 }
 
 tl::expected<GetReplicaListResponse, ErrorCode>
-WrappedMasterService::InterMasterGetReplicaList(
-    const std::string& key, const std::string& tenant_id) {
+WrappedMasterService::InterMasterGetReplicaList(const std::string& key,
+                                                const std::string& tenant_id) {
     return execute_rpc(
         "InterMasterGetReplicaList",
         [&] {
-            return master_service_.InterMasterGetReplicaList(key,
-                                                             tenant_id);
+            return master_service_.InterMasterGetReplicaList(key, tenant_id);
         },
         [&](auto& timer) { timer.LogRequest("key=", key); }, [] {}, [] {});
 }
@@ -2605,17 +2619,17 @@ WrappedMasterService::InterMasterBatchGetReplicaList(
     }
     if (!vsegments.empty()) {
         auto layouts = master_service_.BuildVSegmentLayoutTable(vsegments);
-        AttachVSegmentLayoutTableToFirstSuccess(results,
-                                                std::move(layouts));
+        AttachVSegmentLayoutTableToFirstSuccess(results, std::move(layouts));
     }
     return results;
 }
 
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
-WrappedMasterService::InterMasterPutStart(
-    const UUID& client_id, const std::string& key,
-    const std::string& tenant_id, uint64_t slice_length,
-    const ReplicateConfig& config) {
+WrappedMasterService::InterMasterPutStart(const UUID& client_id,
+                                          const std::string& key,
+                                          const std::string& tenant_id,
+                                          uint64_t slice_length,
+                                          const ReplicateConfig& config) {
     return execute_rpc(
         "InterMasterPutStart", PerfKey::MASTER_RPC_PUT_START,
         [&] {
@@ -2630,10 +2644,11 @@ WrappedMasterService::InterMasterPutStart(
 }
 
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
-WrappedMasterService::InterMasterUpsertStart(
-    const UUID& client_id, const std::string& key,
-    const std::string& tenant_id, uint64_t slice_length,
-    const ReplicateConfig& config) {
+WrappedMasterService::InterMasterUpsertStart(const UUID& client_id,
+                                             const std::string& key,
+                                             const std::string& tenant_id,
+                                             uint64_t slice_length,
+                                             const ReplicateConfig& config) {
     return execute_rpc(
         "InterMasterUpsertStart", PerfKey::MASTER_RPC_UPSERT_START,
         [&] {
@@ -2653,8 +2668,8 @@ WrappedMasterService::InterMasterExportSlot(
     return execute_rpc(
         "InterMasterExportSlot",
         [&] {
-            return master_service_.InterMasterExportSlot(
-                slot, requester_master_id);
+            return master_service_.InterMasterExportSlot(slot,
+                                                         requester_master_id);
         },
         [&](auto& timer) {
             timer.LogRequest("slot=", slot,
@@ -2663,8 +2678,7 @@ WrappedMasterService::InterMasterExportSlot(
         [] {}, [] {});
 }
 
-tl::expected<bool, ErrorCode>
-WrappedMasterService::InterMasterAckSlotImported(
+tl::expected<bool, ErrorCode> WrappedMasterService::InterMasterAckSlotImported(
     uint16_t slot, const std::string& importer_master_id) {
     return execute_rpc(
         "InterMasterAckSlotImported",
@@ -2673,8 +2687,7 @@ WrappedMasterService::InterMasterAckSlotImported(
                 slot, importer_master_id);
         },
         [&](auto& timer) {
-            timer.LogRequest("slot=", slot,
-                             ", importer=", importer_master_id);
+            timer.LogRequest("slot=", slot, ", importer=", importer_master_id);
         },
         [] {}, [] {});
 }
@@ -2768,6 +2781,8 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::InterMasterFreeReplicas,
         &WrappedMasterService::InterMasterGetReplicaList,
         &WrappedMasterService::InterMasterHandshake,
+        &WrappedMasterService::InterMasterReadStreamSnapshot,
+        &WrappedMasterService::InterMasterRetainStreamSnapshots,
         &WrappedMasterService::InterMasterPutStart,
         &WrappedMasterService::InterMasterUpsertStart,
         &WrappedMasterService::RemoveObjectHeartbeat,

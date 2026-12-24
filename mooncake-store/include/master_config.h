@@ -145,6 +145,8 @@ struct MasterConfig {
     bool weight_management_oplog_capability_confirmed = false;
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
+    bool enable_oplog_pruning = false;
+    std::string oplog_deployment_mode = "multi";
     uint64_t snapshot_chunk_object_count = 1000000;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
@@ -233,16 +235,17 @@ struct MasterConfig {
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
     // Policy-driven tier down: below the memory watermark, copy the coldest
-    // objects down to local disk while keeping their MEMORY replica (tier down is
-    // a copy, not a reclaim), so a later reclaim can discard them safely. There
-    // is no separate enable switch: a non-zero per-cycle budget is the control,
-    // and 0 keeps the driver off. A reclaim always wins, so a cycle that reaches
-    // the watermark evicts instead of demoting.
+    // objects down to local disk while keeping their MEMORY replica (tier down
+    // is a copy, not a reclaim), so a later reclaim can discard them safely.
+    // There is no separate enable switch: a non-zero per-cycle budget is the
+    // control, and 0 keeps the driver off. A reclaim always wins, so a cycle
+    // that reaches the watermark evicts instead of demoting.
     uint64_t io_pattern_tier_down_bytes_per_cycle = 0;
     // Admission gates. The frequency threshold defaults to 2, matching the
     // master's own second-touch promotion gate; 1 restores the previous
-    // admit-on-first-sight behaviour. A negative watermark means "derive it from
-    // eviction_high_watermark_ratio", so admission stops before eviction starts.
+    // admit-on-first-sight behaviour. A negative watermark means "derive it
+    // from eviction_high_watermark_ratio", so admission stops before eviction
+    // starts.
     uint32_t io_pattern_admission_frequency_threshold = 2;
     double io_pattern_admission_watermark_ratio = -1.0;
     // Max promotion tasks PromotionObjectHeartbeat returns to a single
@@ -324,6 +327,8 @@ class MasterServiceSupervisorConfig {
     bool weight_management_oplog_capability_confirmed = false;
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
+    bool enable_oplog_pruning = false;
+    std::string oplog_deployment_mode = "multi";
     uint64_t snapshot_chunk_object_count = 1000000;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
@@ -397,16 +402,17 @@ class MasterServiceSupervisorConfig {
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
     // Policy-driven tier down: below the memory watermark, copy the coldest
-    // objects down to local disk while keeping their MEMORY replica (tier down is
-    // a copy, not a reclaim), so a later reclaim can discard them safely. There
-    // is no separate enable switch: a non-zero per-cycle budget is the control,
-    // and 0 keeps the driver off. A reclaim always wins, so a cycle that reaches
-    // the watermark evicts instead of demoting.
+    // objects down to local disk while keeping their MEMORY replica (tier down
+    // is a copy, not a reclaim), so a later reclaim can discard them safely.
+    // There is no separate enable switch: a non-zero per-cycle budget is the
+    // control, and 0 keeps the driver off. A reclaim always wins, so a cycle
+    // that reaches the watermark evicts instead of demoting.
     uint64_t io_pattern_tier_down_bytes_per_cycle = 0;
     // Admission gates. The frequency threshold defaults to 2, matching the
     // master's own second-touch promotion gate; 1 restores the previous
-    // admit-on-first-sight behaviour. A negative watermark means "derive it from
-    // eviction_high_watermark_ratio", so admission stops before eviction starts.
+    // admit-on-first-sight behaviour. A negative watermark means "derive it
+    // from eviction_high_watermark_ratio", so admission stops before eviction
+    // starts.
     uint32_t io_pattern_admission_frequency_threshold = 2;
     double io_pattern_admission_watermark_ratio = -1.0;
     uint32_t promotion_max_per_heartbeat = 1;
@@ -529,6 +535,8 @@ class MasterServiceSupervisorConfig {
             config.weight_management_oplog_capability_confirmed;
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
+        enable_oplog_pruning = config.enable_oplog_pruning;
+        oplog_deployment_mode = config.oplog_deployment_mode;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
@@ -709,16 +717,17 @@ class WrappedMasterServiceConfig {
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
     // Policy-driven tier down: below the memory watermark, copy the coldest
-    // objects down to local disk while keeping their MEMORY replica (tier down is
-    // a copy, not a reclaim), so a later reclaim can discard them safely. There
-    // is no separate enable switch: a non-zero per-cycle budget is the control,
-    // and 0 keeps the driver off. A reclaim always wins, so a cycle that reaches
-    // the watermark evicts instead of demoting.
+    // objects down to local disk while keeping their MEMORY replica (tier down
+    // is a copy, not a reclaim), so a later reclaim can discard them safely.
+    // There is no separate enable switch: a non-zero per-cycle budget is the
+    // control, and 0 keeps the driver off. A reclaim always wins, so a cycle
+    // that reaches the watermark evicts instead of demoting.
     uint64_t io_pattern_tier_down_bytes_per_cycle = 0;
     // Admission gates. The frequency threshold defaults to 2, matching the
     // master's own second-touch promotion gate; 1 restores the previous
-    // admit-on-first-sight behaviour. A negative watermark means "derive it from
-    // eviction_high_watermark_ratio", so admission stops before eviction starts.
+    // admit-on-first-sight behaviour. A negative watermark means "derive it
+    // from eviction_high_watermark_ratio", so admission stops before eviction
+    // starts.
     uint32_t io_pattern_admission_frequency_threshold = 2;
     double io_pattern_admission_watermark_ratio = -1.0;
     uint32_t promotion_max_per_heartbeat = 1;
@@ -745,6 +754,8 @@ class WrappedMasterServiceConfig {
     bool weight_management_oplog_capability_confirmed = false;
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
+    bool enable_oplog_pruning = false;
+    std::string oplog_deployment_mode = "multi";
     uint64_t snapshot_chunk_object_count = 1000000;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
@@ -770,7 +781,8 @@ class WrappedMasterServiceConfig {
     //   cvm_segments_vsegment_exclusive —— 声明本集群 segment 为「vsegment
     //       专用且当前为空」。true 时自动发现可直接按 capacity 切分；false
     //       时自动发现拒绝，需通过空间管理机制显式声明可分配范围（避免把
-    //       总容量当作空闲空间）。仅在初始化阶段整个集群专供 vsegment 时置 true。
+    //       总容量当作空闲空间）。仅在初始化阶段整个集群专供 vsegment 时置
+    //       true。
     std::string cvm_segment_default_medium = "REGISTERED_MEMORY";
     bool cvm_segments_vsegment_exclusive = false;
     std::string root_fs_dir = DEFAULT_ROOT_FS_DIR;
@@ -879,6 +891,8 @@ class WrappedMasterServiceConfig {
             config.weight_management_oplog_capability_confirmed;
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
+        enable_oplog_pruning = config.enable_oplog_pruning;
+        oplog_deployment_mode = config.oplog_deployment_mode;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
@@ -1023,6 +1037,8 @@ class WrappedMasterServiceConfig {
             config.weight_management_oplog_capability_confirmed;
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
+        enable_oplog_pruning = config.enable_oplog_pruning;
+        oplog_deployment_mode = config.oplog_deployment_mode;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
@@ -1099,6 +1115,8 @@ class MasterServiceConfigBuilder {
     bool weight_management_oplog_capability_confirmed_ = false;
     uint64_t weight_import_idle_timeout_ms_ = 5 * 60 * 1000;
     bool enable_oplog_snapshot_ = false;
+    bool enable_oplog_pruning_ = false;
+    std::string oplog_deployment_mode_ = "multi";
     uint64_t snapshot_chunk_object_count_ = 1000000;
     int oplog_poll_interval_ms_ = 1000;
     uint32_t oplog_batch_max_entries_ = 1024;
@@ -1267,6 +1285,16 @@ class MasterServiceConfigBuilder {
 
     MasterServiceConfigBuilder& set_enable_oplog_snapshot(bool enable) {
         enable_oplog_snapshot_ = enable;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_enable_oplog_pruning(bool enable) {
+        enable_oplog_pruning_ = enable;
+        return *this;
+    }
+
+    MasterServiceConfigBuilder& set_oplog_deployment_mode(std::string mode) {
+        oplog_deployment_mode_ = std::move(mode);
         return *this;
     }
 
@@ -1463,16 +1491,17 @@ class MasterServiceConfig {
     uint32_t promotion_admission_threshold = 2;
     uint32_t promotion_queue_limit = 50000;
     // Policy-driven tier down: below the memory watermark, copy the coldest
-    // objects down to local disk while keeping their MEMORY replica (tier down is
-    // a copy, not a reclaim), so a later reclaim can discard them safely. There
-    // is no separate enable switch: a non-zero per-cycle budget is the control,
-    // and 0 keeps the driver off. A reclaim always wins, so a cycle that reaches
-    // the watermark evicts instead of demoting.
+    // objects down to local disk while keeping their MEMORY replica (tier down
+    // is a copy, not a reclaim), so a later reclaim can discard them safely.
+    // There is no separate enable switch: a non-zero per-cycle budget is the
+    // control, and 0 keeps the driver off. A reclaim always wins, so a cycle
+    // that reaches the watermark evicts instead of demoting.
     uint64_t io_pattern_tier_down_bytes_per_cycle = 0;
     // Admission gates. The frequency threshold defaults to 2, matching the
     // master's own second-touch promotion gate; 1 restores the previous
-    // admit-on-first-sight behaviour. A negative watermark means "derive it from
-    // eviction_high_watermark_ratio", so admission stops before eviction starts.
+    // admit-on-first-sight behaviour. A negative watermark means "derive it
+    // from eviction_high_watermark_ratio", so admission stops before eviction
+    // starts.
     uint32_t io_pattern_admission_frequency_threshold = 2;
     double io_pattern_admission_watermark_ratio = -1.0;
     uint32_t promotion_max_per_heartbeat = 1;
@@ -1499,6 +1528,8 @@ class MasterServiceConfig {
     bool weight_management_oplog_capability_confirmed = false;
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
+    bool enable_oplog_pruning = false;
+    std::string oplog_deployment_mode = "multi";
     bool enable_stream_snapshot_gc = false;
     uint64_t stream_snapshot_gc_max_prefixes = 8;
     uint64_t snapshot_chunk_object_count = 1000000;
@@ -1528,7 +1559,8 @@ class MasterServiceConfig {
     //   cvm_segments_vsegment_exclusive —— 声明本集群 segment 为「vsegment
     //       专用且当前为空」。true 时自动发现可直接按 capacity 切分；false
     //       时自动发现拒绝，需通过空间管理机制显式声明可分配范围（避免把
-    //       总容量当作空闲空间）。仅在初始化阶段整个集群专供 vsegment 时置 true。
+    //       总容量当作空闲空间）。仅在初始化阶段整个集群专供 vsegment 时置
+    //       true。
     std::string cvm_segment_default_medium = "REGISTERED_MEMORY";
     bool cvm_segments_vsegment_exclusive = false;
     std::string root_fs_dir = DEFAULT_ROOT_FS_DIR;
@@ -1631,6 +1663,8 @@ class MasterServiceConfig {
             config.weight_management_oplog_capability_confirmed;
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
+        enable_oplog_pruning = config.enable_oplog_pruning;
+        oplog_deployment_mode = config.oplog_deployment_mode;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
@@ -1715,6 +1749,8 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
         weight_management_oplog_capability_confirmed_;
     config.weight_import_idle_timeout_ms = weight_import_idle_timeout_ms_;
     config.enable_oplog_snapshot = enable_oplog_snapshot_;
+    config.enable_oplog_pruning = enable_oplog_pruning_;
+    config.oplog_deployment_mode = oplog_deployment_mode_;
     config.snapshot_chunk_object_count = snapshot_chunk_object_count_;
     config.oplog_poll_interval_ms = oplog_poll_interval_ms_;
     config.oplog_batch_max_entries = oplog_batch_max_entries_;

@@ -8,6 +8,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 
 #include "ha/snapshot/batch_oplog/snapshot_version_guard.h"
@@ -32,9 +33,22 @@ struct BatchOpLogStreamCompactorResourceOptions {
     uint64_t max_restore_entries_per_second{100000};
 };
 
+struct BatchOpLogStreamCompactorReplicationOptions {
+    bool required{false};
+    std::function<bool(std::string_view token, std::string_view latest,
+                       std::string_view fallback)>
+        retain;
+};
+
+struct BatchOpLogStreamCompactorPruningOptions {
+    bool enabled{false};
+    uint64_t max_batches_per_round{5000};
+    std::chrono::milliseconds round_interval{1000};
+};
+
 // Builds and publishes batch OpLog snapshots for one per-master OpLog stream
 // on its owning (serving) master. Restores into private temporary state and
-// never deletes OpLog batches or advances compaction_floor.
+// deletes batches only when pruning is explicitly enabled after retention.
 class BatchOpLogStreamCompactor {
    public:
     using LeaseFactory =
@@ -46,7 +60,10 @@ class BatchOpLogStreamCompactor {
         uint64_t snapshot_interval_seconds, size_t chunk_object_count,
         LeaseFactory lease_factory = {},
         const BatchOpLogStreamCompactorGcOptions& gc_options = {},
-        const BatchOpLogStreamCompactorResourceOptions& resource_options = {});
+        const BatchOpLogStreamCompactorResourceOptions& resource_options = {},
+        const BatchOpLogStreamCompactorReplicationOptions& replication_options =
+            {},
+        const BatchOpLogStreamCompactorPruningOptions& pruning_options = {});
     ~BatchOpLogStreamCompactor();
 
     BatchOpLogStreamCompactor(const BatchOpLogStreamCompactor&) = delete;
@@ -64,6 +81,7 @@ class BatchOpLogStreamCompactor {
     void SchedulerLoop();
     bool StopRequested() const;
     void WaitFor(std::chrono::milliseconds duration);
+    void PrunePublishedSnapshots(const SnapshotMaintenanceLease& lease);
 
     HaKvBackend& backend_;
     SnapshotObjectStore& object_store_;
@@ -75,6 +93,9 @@ class BatchOpLogStreamCompactor {
     LeaseFactory lease_factory_;
     BatchOpLogStreamCompactorGcOptions gc_options_;
     BatchOpLogStreamCompactorResourceOptions resource_options_;
+    BatchOpLogStreamCompactorReplicationOptions replication_options_;
+    BatchOpLogStreamCompactorPruningOptions pruning_options_;
+    bool replication_pending_{false};
 
     mutable std::mutex mutex_;
     std::condition_variable cv_;

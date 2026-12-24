@@ -1,6 +1,7 @@
 #include "ha/snapshot/batch_oplog/batch_oplog_stream_compactor.h"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 #include <exception>
 #include <utility>
@@ -12,6 +13,7 @@
 #include "ha/oplog/oplog_applier.h"
 #include "ha/oplog/oplog_batch_storage.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_gc.h"
+#include "ha/snapshot/batch_oplog/batch_oplog_pruning_coordinator.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
 #include "ha/snapshot/batch_oplog/snapshot_file_lock.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_publisher.h"
@@ -60,7 +62,9 @@ BatchOpLogStreamCompactor::BatchOpLogStreamCompactor(
     uint64_t snapshot_interval_seconds, size_t chunk_object_count,
     LeaseFactory lease_factory,
     const BatchOpLogStreamCompactorGcOptions& gc_options,
-    const BatchOpLogStreamCompactorResourceOptions& resource_options)
+    const BatchOpLogStreamCompactorResourceOptions& resource_options,
+    const BatchOpLogStreamCompactorReplicationOptions& replication_options,
+    const BatchOpLogStreamCompactorPruningOptions& pruning_options)
     : backend_(backend),
       object_store_(object_store),
       cluster_id_(std::move(cluster_id)),
@@ -70,7 +74,11 @@ BatchOpLogStreamCompactor::BatchOpLogStreamCompactor(
       chunk_object_count_(chunk_object_count),
       lease_factory_(std::move(lease_factory)),
       gc_options_(gc_options),
-      resource_options_(resource_options) {
+      resource_options_(resource_options),
+      replication_options_(replication_options),
+      pruning_options_(pruning_options),
+      replication_pending_(replication_options.required &&
+                           pruning_options.enabled) {
     if (!gc_options_.version_guard) {
         gc_options_.version_guard = std::make_shared<SnapshotVersionGuard>();
     }
@@ -159,7 +167,8 @@ ErrorCode BatchOpLogStreamCompactor::RunOnce() {
     }
     const uint64_t max_published = std::max(
         latest_valid ? latest_batch : 0, fallback_valid ? fallback_batch : 0);
-    if (durable_prefix.batch_id <= max_published) {
+    if (durable_prefix.batch_id <= max_published && !replication_pending_ &&
+        !pruning_options_.enabled) {
         return ErrorCode::OK;
     }
 
@@ -187,8 +196,26 @@ ErrorCode BatchOpLogStreamCompactor::RunOnce() {
     if (err != ErrorCode::OK) {
         return err;
     }
-    if (durable_prefix.batch_id == 0 ||
-        (latest_valid && durable_prefix.batch_id <= latest_batch)) {
+    if (durable_prefix.batch_id == 0) return ErrorCode::OK;
+    if (latest_valid && durable_prefix.batch_id <= latest_batch) {
+        if (replication_pending_) {
+            std::string latest_json;
+            std::string fallback_json;
+            err = backend_.Get(latest_key, latest_json);
+            if (err != ErrorCode::OK) return err;
+            err = backend_.Get(fallback_key, fallback_json);
+            if (err != ErrorCode::OK && err != ErrorCode::ETCD_KEY_NOT_EXIST) {
+                return err;
+            }
+            const bool retained =
+                replication_options_.retain &&
+                replication_options_.retain(
+                    lease->owner_token(), latest_json,
+                    err == ErrorCode::OK ? fallback_json : "");
+            if (!retained) return ErrorCode::OK;
+            replication_pending_ = false;
+        }
+        if (pruning_options_.enabled) PrunePublishedSnapshots(*lease);
         return ErrorCode::OK;
     }
     // Fixed convergence target for this cycle: batches committed after this
@@ -346,8 +373,9 @@ ErrorCode BatchOpLogStreamCompactor::RunOnce() {
 
         BatchOpLogSnapshotPublisher publisher(backend_, cluster_id_,
                                               source_id_);
-        const auto publication =
-            publisher.PublishWithResult(*lease, *descriptor_json);
+        std::optional<std::string> expected_fallback;
+        const auto publication = publisher.PublishWithResult(
+            *lease, *descriptor_json, &expected_fallback);
         const auto publish_err = publication.ToLegacyError();
         if (publication.status == KvWriteStatus::kOutcomeUnknown) {
             LOG(WARNING)
@@ -364,6 +392,20 @@ ErrorCode BatchOpLogStreamCompactor::RunOnce() {
                              << cleanup.error();
             }
             return publish_err;
+        }
+        if (replication_options_.required) {
+            const bool retained = replication_options_.retain &&
+                                  replication_options_.retain(
+                                      lease->owner_token(), *descriptor_json,
+                                      expected_fallback.value_or(""));
+            if (!retained) {
+                replication_pending_ = true;
+                LOG(WARNING) << "Stream snapshot remote retention deferred: "
+                                "source="
+                             << source_id_ << ", snapshot_id=" << snapshot_id;
+                return ErrorCode::OK;
+            }
+            replication_pending_ = false;
         }
         LOG(INFO) << "Published per-stream OpLog snapshot: cluster="
                   << cluster_id_ << ", source=" << source_id_
@@ -397,7 +439,80 @@ ErrorCode BatchOpLogStreamCompactor::RunOnce() {
                       << source_id_ << ", deleted=" << deleted;
         }
     }
+    if (pruning_options_.enabled) PrunePublishedSnapshots(*lease);
     return ErrorCode::OK;
+}
+
+void BatchOpLogStreamCompactor::PrunePublishedSnapshots(
+    const SnapshotMaintenanceLease& lease) {
+    const auto cancelled = [this, &lease] {
+        return StopRequested() || !lease.IsHeld();
+    };
+    for (;;) {
+        if (replication_options_.required) {
+            std::string latest_json;
+            std::string fallback_json;
+            ErrorCode read_err = backend_.Get(
+                ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_, source_id_),
+                latest_json);
+            if (read_err != ErrorCode::OK) return;
+            read_err = backend_.Get(
+                ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_, source_id_),
+                fallback_json);
+            if (read_err != ErrorCode::OK &&
+                read_err != ErrorCode::ETCD_KEY_NOT_EXIST) {
+                return;
+            }
+            const bool retained =
+                replication_options_.retain &&
+                replication_options_.retain(
+                    lease.owner_token(), latest_json,
+                    read_err == ErrorCode::OK ? fallback_json : "");
+            if (!retained) {
+                replication_pending_ = true;
+                LOG(WARNING) << "Per-stream pruning paused until a remote "
+                                "snapshot replica is retained: source="
+                             << source_id_;
+                return;
+            }
+            replication_pending_ = false;
+        }
+        BatchOpLogPruningCoordinator pruning(
+            backend_, object_store_, cluster_id_, snapshot_root_, source_id_);
+        const ErrorCode err =
+            pruning.Run(lease, cancelled, UINT64_MAX, {}, true,
+                        pruning_options_.max_batches_per_round);
+        if (err != ErrorCode::OK) {
+            LOG(WARNING) << "Per-stream OpLog pruning deferred: source="
+                         << source_id_ << ", err=" << toString(err);
+            return;
+        }
+        std::string fallback;
+        if (backend_.Get(
+                ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_, source_id_),
+                fallback) != ErrorCode::OK) {
+            return;
+        }
+        const auto descriptor =
+            ha::DecodeBatchOpLogSnapshotDescriptor(fallback);
+        if (!descriptor) return;
+        std::string floor_value;
+        const ErrorCode floor_err =
+            backend_.Get(ha::BuildBatchOpLogSnapshotCompactionFloorKey(
+                             cluster_id_, source_id_),
+                         floor_value);
+        if (floor_err != ErrorCode::OK) return;
+        uint64_t floor = 0;
+        const auto parsed = std::from_chars(
+            floor_value.data(), floor_value.data() + floor_value.size(), floor);
+        if (parsed.ec != std::errc() ||
+            parsed.ptr != floor_value.data() + floor_value.size()) {
+            return;
+        }
+        if (floor >= descriptor->last_included_batch_id) return;
+        WaitFor(pruning_options_.round_interval);
+        if (cancelled()) return;
+    }
 }
 
 void BatchOpLogStreamCompactor::SchedulerLoop() {

@@ -3,6 +3,7 @@
 #include <functional>
 #include <string>
 
+#include "ha/kv/ha_kv_backend.h"
 #include "types.h"
 
 namespace mooncake {
@@ -10,6 +11,12 @@ namespace mooncake {
 class HaKvBackend;
 class SnapshotObjectStore;
 class SnapshotMaintenanceLease;
+
+bool RetainBatchOpLogSnapshot(SnapshotObjectStore& source,
+                              SnapshotObjectStore& local,
+                              const std::string& root,
+                              const std::string& pointer,
+                              const std::function<bool()>& cancelled);
 
 // Runs only after snapshot publication, under the same maintenance lease.
 // The reader-visible floor always precedes batch deletion. Errors retain data
@@ -19,16 +26,23 @@ class BatchOpLogPruningCoordinator {
     BatchOpLogPruningCoordinator(HaKvBackend& backend,
                                  SnapshotObjectStore& object_store,
                                  std::string cluster_id,
-                                 std::string snapshot_root);
+                                 std::string snapshot_root,
+                                 std::string source_id = {});
 
-    ErrorCode Run(const SnapshotMaintenanceLease& lease,
-                  const std::function<bool()>& cancelled = {});
+    ErrorCode Run(
+        const SnapshotMaintenanceLease& lease,
+        const std::function<bool()>& cancelled = {},
+        uint64_t max_floor = UINT64_MAX,
+        const std::vector<KvCompare>& fences = std::vector<KvCompare>{},
+        bool delete_batches = true,
+        uint64_t max_batches_per_round = UINT64_MAX);
 
    private:
     HaKvBackend& backend_;
     SnapshotObjectStore& object_store_;
     std::string cluster_id_;
     std::string snapshot_root_;
+    std::string source_id_;
 };
 
 }  // namespace mooncake
