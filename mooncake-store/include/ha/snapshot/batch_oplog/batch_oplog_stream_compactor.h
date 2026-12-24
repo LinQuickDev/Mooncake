@@ -1,6 +1,7 @@
 #pragma once
 
 #include <condition_variable>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -26,6 +27,11 @@ struct BatchOpLogStreamCompactorGcOptions {
     std::shared_ptr<SnapshotVersionGuard> version_guard;
 };
 
+struct BatchOpLogStreamCompactorResourceOptions {
+    size_t max_temporary_memory_bytes{4ULL * 1024 * 1024 * 1024};
+    uint64_t max_restore_entries_per_second{100000};
+};
+
 // Builds and publishes batch OpLog snapshots for one per-master OpLog stream
 // on its owning (serving) master. Restores into private temporary state and
 // never deletes OpLog batches or advances compaction_floor.
@@ -39,7 +45,8 @@ class BatchOpLogStreamCompactor {
         std::string cluster_id, std::string source_id,
         uint64_t snapshot_interval_seconds, size_t chunk_object_count,
         LeaseFactory lease_factory = {},
-        const BatchOpLogStreamCompactorGcOptions& gc_options = {});
+        const BatchOpLogStreamCompactorGcOptions& gc_options = {},
+        const BatchOpLogStreamCompactorResourceOptions& resource_options = {});
     ~BatchOpLogStreamCompactor();
 
     BatchOpLogStreamCompactor(const BatchOpLogStreamCompactor&) = delete;
@@ -56,6 +63,7 @@ class BatchOpLogStreamCompactor {
    private:
     void SchedulerLoop();
     bool StopRequested() const;
+    void WaitFor(std::chrono::milliseconds duration);
 
     HaKvBackend& backend_;
     SnapshotObjectStore& object_store_;
@@ -66,6 +74,7 @@ class BatchOpLogStreamCompactor {
     size_t chunk_object_count_;
     LeaseFactory lease_factory_;
     BatchOpLogStreamCompactorGcOptions gc_options_;
+    BatchOpLogStreamCompactorResourceOptions resource_options_;
 
     mutable std::mutex mutex_;
     std::condition_variable cv_;

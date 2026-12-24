@@ -38,6 +38,16 @@ TEST(StandbyMetadataStoreTest, EmptySnapshotCompletesWithoutObjects) {
     EXPECT_TRUE(cursor.done());
 }
 
+TEST(StandbyMetadataStoreTest, MemoryEstimateIncludesObjectPayloads) {
+    StandbyMetadataStore store;
+    const size_t empty = store.EstimateMemoryBytes();
+    StandbyObjectMetadata metadata;
+    metadata.group_id = std::string(2048, 'g');
+    metadata.session_id = std::string(2048, 's');
+    ASSERT_TRUE(store.PutMetadata("tenant", std::string(4096, 'k'), metadata));
+    EXPECT_GT(store.EstimateMemoryBytes(), empty + 8192);
+}
+
 TEST(StandbyMetadataStoreTest, CopiesMultipleTenantsAcrossBoundedChunks) {
     StandbyMetadataStore store;
     ASSERT_TRUE(store.PutMetadata("tenant-a", "a1", MakeMetadata(1)));

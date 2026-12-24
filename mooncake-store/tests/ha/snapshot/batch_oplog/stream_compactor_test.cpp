@@ -910,6 +910,49 @@ class StreamCompactorTest : public ::testing::Test {
 
 }  // namespace
 
+TEST_F(StreamCompactorTest, MemoryBudgetSkipsPublicationAndAllowsRetry) {
+    AppendBatch(kSourceA, {MakeRemoveEntry("key")});
+    BatchOpLogStreamCompactorResourceOptions resources;
+    resources.max_temporary_memory_bytes = 1;
+    BatchOpLogStreamCompactor compactor(
+        backend_, *fault_store_, kCluster, kSourceA,
+        /*snapshot_interval_seconds=*/60, /*chunk_object_count=*/2,
+        LeaseFactoryFor(kSourceA, 100), {}, resources);
+
+    EXPECT_EQ(ErrorCode::BUFFER_OVERFLOW, compactor.RunOnce());
+    std::string latest;
+    EXPECT_EQ(
+        ErrorCode::ETCD_KEY_NOT_EXIST,
+        backend_.Get(ha::BuildBatchOpLogSnapshotLatestKey(kCluster, kSourceA),
+                     latest));
+
+    auto retry = MakeCompactor(kSourceA);
+    EXPECT_EQ(ErrorCode::OK, retry->RunOnce());
+    ASSERT_EQ(ErrorCode::OK, backend_.Get(ha::BuildBatchOpLogSnapshotLatestKey(
+                                              kCluster, kSourceA),
+                                          latest));
+}
+
+TEST_F(StreamCompactorTest, StopInterruptsRestoreThrottle) {
+    AppendBatch(kSourceA, {MakeRemoveEntry("key")});
+    BatchOpLogStreamCompactorResourceOptions resources;
+    resources.max_restore_entries_per_second = 1;
+    BatchOpLogStreamCompactor compactor(
+        backend_, *fault_store_, kCluster, kSourceA,
+        /*snapshot_interval_seconds=*/60, /*chunk_object_count=*/2,
+        LeaseFactoryFor(kSourceA, 100), {}, resources);
+    ErrorCode result = ErrorCode::OK;
+    std::thread worker([&] { result = compactor.RunOnce(); });
+    std::this_thread::sleep_for(std::chrono::milliseconds(100));
+
+    const auto stopped_at = std::chrono::steady_clock::now();
+    compactor.Stop();
+    worker.join();
+    EXPECT_LT(std::chrono::steady_clock::now() - stopped_at,
+              std::chrono::milliseconds(900));
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, result);
+}
+
 TEST_F(StreamCompactorTest, UnknownCommitOutcomeRetainsPublishedSnapshot) {
     AppendBatch(kSourceA, {MakeRemoveEntry("key")});
     auto compactor = MakeCompactor(kSourceA);

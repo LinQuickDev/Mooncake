@@ -42,6 +42,35 @@ bool ValidateObjectUploadRecord(const ObjectUploadRecord& record) {
             (!record.upload_finished && record.not_before_ms == 0));
 }
 
+void AddSaturated(size_t& total, size_t bytes) {
+    if (bytes > std::numeric_limits<size_t>::max() - total) {
+        total = std::numeric_limits<size_t>::max();
+    } else {
+        total += bytes;
+    }
+}
+
+void AddString(size_t& total, const std::string& value) {
+    AddSaturated(total, value.capacity());
+}
+
+void AddIdentity(size_t& total, const WeightRevisionIdentity& identity) {
+    AddSaturated(total, sizeof(WeightRevisionIdentity));
+    AddString(total, identity.tenant_id);
+    AddString(total, identity.name_space);
+    AddString(total, identity.resource_id);
+    AddString(total, identity.revision);
+}
+
+void AddTarget(size_t& total, const ObjectReplicaTarget& target) {
+    AddSaturated(total, sizeof(ObjectReplicaTarget));
+    AddString(total, target.provider);
+    AddString(total, target.endpoint);
+    AddString(total, target.bucket);
+    AddString(total, target.region);
+    AddString(total, target.prefix);
+}
+
 }  // namespace
 
 bool StandbyMetadataStore::ApplyObjectReplicaMutation(
@@ -247,6 +276,79 @@ size_t StandbyMetadataStore::GetKeyCount() const {
         count += objects.size();
     }
     return count;
+}
+
+size_t StandbyMetadataStore::EstimateMemoryBytes() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    size_t total = sizeof(*this);
+    AddSaturated(total, store_.bucket_count() * sizeof(void*));
+    for (const auto& [tenant_id, objects] : store_) {
+        AddSaturated(total, sizeof(tenant_id) + sizeof(objects));
+        AddString(total, tenant_id);
+        AddSaturated(total, objects.bucket_count() * sizeof(void*));
+        for (const auto& [key, metadata] : objects) {
+            AddSaturated(total, sizeof(key) + sizeof(metadata) + sizeof(void*));
+            AddString(total, key);
+            AddString(total, metadata.group_id);
+            AddString(total, metadata.session_id);
+            AddSaturated(total, metadata.replicas.capacity() *
+                                    sizeof(Replica::Descriptor));
+        }
+    }
+    if (object_storage_target_) AddTarget(total, *object_storage_target_);
+    AddSaturated(total, object_upload_names_.bucket_count() * sizeof(void*));
+    for (const auto& [replica_id, name] : object_upload_names_) {
+        (void)replica_id;
+        AddSaturated(total, sizeof(name) + sizeof(void*));
+        AddString(total, name);
+    }
+    for (const auto& [name, record] : object_uploads_) {
+        AddSaturated(total, sizeof(name) + sizeof(record) + sizeof(void*));
+        AddString(total, name);
+        AddTarget(total, record.target);
+        AddString(total, record.tenant_id);
+        AddString(total, record.key);
+        AddString(total, record.object.object_key);
+    }
+    for (const auto& [identity, metadata] : weight_metadata_) {
+        AddSaturated(total, sizeof(identity) + sizeof(metadata));
+        AddIdentity(total, identity);
+        AddString(total, metadata.manifest.manifest_key);
+        AddString(total, metadata.manifest.manifest_sha256);
+        AddString(total, metadata.manifest.payload_group_id);
+        AddString(total, metadata.manifest.payload_keys_sha256);
+        AddString(total, metadata.affinity_digest);
+        AddSaturated(total, metadata.import_layout.capacity() *
+                                sizeof(WeightAffinityMappingEntry));
+        for (const auto& entry : metadata.import_layout) {
+            AddString(total, entry.key);
+            AddString(total, entry.affinity_id);
+        }
+    }
+    for (const auto& [identity, generation] : weight_metadata_tombstones_) {
+        (void)generation;
+        AddIdentity(total, identity);
+    }
+    for (const auto& [lease_id, lease] : weight_leases_) {
+        (void)lease_id;
+        AddSaturated(total, sizeof(lease) + sizeof(void*));
+        AddIdentity(total, lease.identity);
+        AddString(total, lease.holder);
+    }
+    for (const auto& [lease_id, lease] : weight_lease_tombstones_) {
+        (void)lease_id;
+        AddSaturated(total, sizeof(lease) + sizeof(void*));
+        AddIdentity(total, lease.identity);
+        AddString(total, lease.holder);
+    }
+    for (const auto& [operation_id, operation] : weight_operations_) {
+        (void)operation_id;
+        AddSaturated(total, sizeof(operation) + sizeof(void*));
+        AddIdentity(total, operation.identity);
+        AddString(total, operation.cursor);
+        AddString(total, operation.message);
+    }
+    return total;
 }
 
 void StandbyMetadataStore::Clear() {

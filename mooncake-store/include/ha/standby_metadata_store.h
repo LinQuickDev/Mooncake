@@ -64,6 +64,8 @@ class StandbyMetadataStore final : public MetadataStore {
                 const std::string& key) const override;
     size_t GetKeyCountForTenant(const std::string& tenant_id) const override;
     size_t GetKeyCount() const override;
+    // Approximates live metadata, string payloads and container overhead.
+    size_t EstimateMemoryBytes() const;
     void Clear();
 
     bool PutWeightMetadata(const WeightRevisionMetadata& metadata) override;

@@ -59,7 +59,8 @@ BatchOpLogStreamCompactor::BatchOpLogStreamCompactor(
     std::string cluster_id, std::string source_id,
     uint64_t snapshot_interval_seconds, size_t chunk_object_count,
     LeaseFactory lease_factory,
-    const BatchOpLogStreamCompactorGcOptions& gc_options)
+    const BatchOpLogStreamCompactorGcOptions& gc_options,
+    const BatchOpLogStreamCompactorResourceOptions& resource_options)
     : backend_(backend),
       object_store_(object_store),
       cluster_id_(std::move(cluster_id)),
@@ -68,7 +69,8 @@ BatchOpLogStreamCompactor::BatchOpLogStreamCompactor(
       snapshot_interval_seconds_(snapshot_interval_seconds),
       chunk_object_count_(chunk_object_count),
       lease_factory_(std::move(lease_factory)),
-      gc_options_(gc_options) {
+      gc_options_(gc_options),
+      resource_options_(resource_options) {
     if (!gc_options_.version_guard) {
         gc_options_.version_guard = std::make_shared<SnapshotVersionGuard>();
     }
@@ -105,6 +107,11 @@ bool BatchOpLogStreamCompactor::IsRunning() const {
 bool BatchOpLogStreamCompactor::StopRequested() const {
     std::lock_guard<std::mutex> lock(mutex_);
     return stop_requested_;
+}
+
+void BatchOpLogStreamCompactor::WaitFor(std::chrono::milliseconds duration) {
+    std::unique_lock<std::mutex> lock(mutex_);
+    cv_.wait_for(lock, duration, [this] { return stop_requested_; });
 }
 
 ErrorCode BatchOpLogStreamCompactor::RunOnce() {
@@ -199,11 +206,66 @@ ErrorCode BatchOpLogStreamCompactor::RunOnce() {
         BatchOpLogSnapshotProvider provider(
             cluster_id_, backend_, object_store_, snapshot_root_, source_id_,
             gc_options_.version_guard, lock_path);
+        bool budget_exceeded = false;
+        size_t estimated_memory_bytes = 0;
+        const auto check_memory_budget = [&] {
+            estimated_memory_bytes = temp_metadata.EstimateMemoryBytes();
+            if (estimated_memory_bytes >
+                resource_options_.max_temporary_memory_bytes) {
+                budget_exceeded = true;
+            }
+            return !budget_exceeded;
+        };
+        const auto restore_started = std::chrono::steady_clock::now();
+        uint64_t throttled_position = 0;
+        BatchOpLogSnapshotRestoreHooks hooks;
+        hooks.on_progress = [&](const std::string&, uint64_t position) {
+            if (!check_memory_budget()) return;
+            const uint64_t rate =
+                resource_options_.max_restore_entries_per_second;
+            if (rate == 0 || position <= throttled_position) return;
+            throttled_position = position;
+            const std::chrono::duration<double> expected =
+                std::chrono::duration<double>(static_cast<double>(position) /
+                                              static_cast<double>(rate));
+            const auto actual =
+                std::chrono::steady_clock::now() - restore_started;
+            if (expected > actual) {
+                WaitFor(std::chrono::duration_cast<std::chrono::milliseconds>(
+                    expected - actual));
+            }
+        };
+        hooks.retry_sleep = [this](std::chrono::milliseconds duration) {
+            WaitFor(duration);
+        };
         auto restored = provider.RestoreBaseline(
             temp_metadata, temp_registry, &applier, 0,
-            [this] { return StopRequested(); }, {}, &target_prefix);
+            [this, &budget_exceeded] {
+                return StopRequested() || budget_exceeded;
+            },
+            hooks, &target_prefix);
         if (!restored) {
+            if (budget_exceeded) {
+                LOG(WARNING) << "Stream snapshot temporary memory budget "
+                                "exceeded: source="
+                             << source_id_
+                             << ", estimated_bytes=" << estimated_memory_bytes
+                             << ", budget_bytes="
+                             << resource_options_.max_temporary_memory_bytes;
+                return ErrorCode::BUFFER_OVERFLOW;
+            }
+            if (StopRequested()) {
+                return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+            }
             return restored.error();
+        }
+        if (!check_memory_budget()) {
+            LOG(WARNING)
+                << "Stream snapshot temporary memory budget exceeded: source="
+                << source_id_ << ", estimated_bytes=" << estimated_memory_bytes
+                << ", budget_bytes="
+                << resource_options_.max_temporary_memory_bytes;
+            return ErrorCode::BUFFER_OVERFLOW;
         }
 
         const uint64_t snap_batch = restored->last_applied_batch_id;
