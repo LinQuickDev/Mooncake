@@ -13,7 +13,8 @@ class SnapshotMaintenanceLease;
 
 class BatchOpLogSnapshotPublisher {
    public:
-    BatchOpLogSnapshotPublisher(HaKvBackend& backend, std::string cluster_id);
+    BatchOpLogSnapshotPublisher(HaKvBackend& backend, std::string cluster_id,
+                                std::string source_id = std::string());
 
     ErrorCode Publish(const SnapshotMaintenanceLease& lease,
                       std::string_view descriptor_json,
@@ -27,6 +28,7 @@ class BatchOpLogSnapshotPublisher {
 
     HaKvBackend& backend_;
     std::string cluster_id_;
+    std::string source_id_;
 };
 
 }  // namespace mooncake

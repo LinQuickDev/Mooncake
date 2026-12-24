@@ -102,6 +102,9 @@ set(MOONCAKE_STORE_MASTER_SOURCES
     ha/snapshot/batch_oplog/writer.cpp
     ha/snapshot/batch_oplog/batch_oplog_snapshot_publisher.cpp
     ha/snapshot/batch_oplog/batch_oplog_snapshot_coordinator.cpp
+    ha/snapshot/batch_oplog/batch_oplog_stream_compactor.cpp
+    ha/snapshot/batch_oplog/snapshot_version_guard.cpp
+    ha/snapshot/batch_oplog/snapshot_file_lock.cpp
     ha/snapshot/batch_oplog/batch_oplog_snapshot_gc.cpp
     ha/snapshot/batch_oplog/batch_oplog_pruning_coordinator.cpp
     ha/snapshot/snapshot_maintenance_lease.cpp

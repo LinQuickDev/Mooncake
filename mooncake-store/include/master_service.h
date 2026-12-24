@@ -62,6 +62,7 @@
 #include "rpc_types.h"
 #include "replica.h"
 #include "ha/ha_types.h"
+#include "ha/snapshot/batch_oplog/snapshot_version_guard.h"
 #include "ha/snapshot/batch_oplog/promotion.h"
 #include "task_manager.h"
 #include "kv_event/kv_event_publisher.h"
@@ -96,10 +97,12 @@ class MasterSnapshotCodecTest;  // test fixture, needs private state access
 
 // Forward declarations
 class AllocationStrategy;
+class BatchOpLogStreamCompactor;
 class HaKvBackend;
 class HttpMetadataServer;
 class OpLogBatchStorage;
 class OrderedOpLogWriter;
+class SnapshotObjectStore;
 
 namespace test {
 class MasterServiceTestPeer;
@@ -211,6 +214,11 @@ class MasterService {
     void SetBatchOpLogTerminalCallback(
         OrderedOpLogWriter::TerminalCallback callback);
     void StopBatchOpLogWriter();
+    // Per-master stream snapshot compactor (internal lifecycle hooks, not RPC
+    // endpoints). Start is idempotent and only activates for per-master
+    // streams with enable_oplog_snapshot=true.
+    void StartStreamSnapshotCompactor();
+    void StopStreamSnapshotCompactor();
     // CVM slot ownership publishing. The CvmController now lives in the HA
     // supervisor so membership keeps running even while this node is a
     // standby; the supervisor injects the lease id it granted and drives the
@@ -2527,6 +2535,12 @@ class MasterService {
     const bool weight_management_mutations_enabled_;
     const uint32_t oplog_batch_max_entries_;
     const uint64_t restore_repair_durable_timeout_ms_;
+    const bool enable_oplog_snapshot_;
+    const size_t snapshot_chunk_object_count_;
+    const uint64_t snapshot_interval_seconds_;
+    const std::string snapshot_object_store_type_;
+    const bool enable_stream_snapshot_gc_;
+    const size_t stream_snapshot_gc_max_prefixes_;
 
     // cluster id for persistent sub directory
     const std::string cluster_id_;
@@ -3224,6 +3238,16 @@ class MasterService {
     std::unique_ptr<OpLogBatchStorage> batch_oplog_storage_;
     std::unique_ptr<OrderedOpLogWriter> ordered_oplog_writer_;
     BatchOpLogWriterFactory batch_oplog_writer_factory_;
+    std::mutex stream_snapshot_compactor_mutex_;
+    std::unique_ptr<SnapshotObjectStore> stream_snapshot_object_store_;
+    std::unique_ptr<BatchOpLogStreamCompactor> stream_snapshot_compactor_;
+    std::shared_ptr<SnapshotObjectStore> snapshot_object_store_for_testing_;
+    std::shared_ptr<SnapshotVersionGuard> stream_snapshot_guard_ =
+        std::make_shared<SnapshotVersionGuard>();
+    std::function<std::chrono::steady_clock::time_point()>
+        oplog_recovery_now_for_testing_;
+    std::function<void(std::chrono::milliseconds)>
+        oplog_recovery_sleep_for_testing_;
 
     // OpLog 流自恢复（冷接管 / 同身份重启）：source 定局登记与 4.2 卡死
     // 分支的分区级日志去重（防 heartbeat 周期重试刷屏）。

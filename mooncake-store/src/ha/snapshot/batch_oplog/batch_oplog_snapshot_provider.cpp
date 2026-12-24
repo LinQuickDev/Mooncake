@@ -1,9 +1,12 @@
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
 
 #include <algorithm>
+#include <chrono>
 #include <map>
 #include <memory>
+#include <optional>
 #include <string_view>
+#include <thread>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -15,6 +18,7 @@
 #include "ha/oplog/oplog_batch_storage.h"
 #include "ha/snapshot/batch_oplog/codec.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
+#include "ha/snapshot/batch_oplog/snapshot_file_lock.h"
 #include "ha/snapshot/object/snapshot_object_store.h"
 
 #include "ha_metric_manager.h"
@@ -174,10 +178,15 @@ void CopyRegistry(const StandbySegmentRegistry& source,
 
 AttemptResult ReplaySuffix(const std::string& cluster_id, HaKvBackend& backend,
                            OpLogApplier& applier, const DurablePrefix* baseline,
-                           const std::function<bool()>& cancelled) {
+                           const std::function<bool()>& cancelled,
+                           const std::string& source_id,
+                           const BatchOpLogSnapshotRestoreHooks& hooks,
+                           const std::string& progress_key,
+                           uint64_t progress_base,
+                           const DurablePrefix* target) {
     HAMetricManager::SnapshotOperationTimer metric_timer(
         HAMetricManager::SnapshotOperation::Replay);
-    OpLogBatchStandbyReader reader(cluster_id, backend, applier);
+    OpLogBatchStandbyReader reader(cluster_id, backend, applier, source_id);
     const DurablePrefix start =
         baseline == nullptr ? DurablePrefix{} : *baseline;
     if (reader.SetBaselineCursor(start) != ErrorCode::OK) {
@@ -186,11 +195,44 @@ AttemptResult ReplaySuffix(const std::string& cluster_id, HaKvBackend& backend,
 
     HAMetricManager::instance().update_snapshot_runtime(
         [](auto& metrics) { metrics.suffix_batches = 0; });
+    std::chrono::milliseconds retry_backoff{50};
+    uint64_t applied_batch_id = start.batch_id;
+    uint64_t suffix_entries = 0;
     for (;;) {
         if (cancelled && cancelled()) {
             return Invalid(ErrorCode::ETCD_CTX_CANCELLED);
         }
-        auto poll = reader.PollOnce();
+        size_t max_batches = 1024;
+        if (target != nullptr) {
+            // Fixed-target mode: baseline at/past target never underflows and
+            // never issues PollOnce(0); exact (batch_id, last_seq) verified.
+            if (applied_batch_id >= target->batch_id) {
+                const uint64_t applied_seq =
+                    applier.GetExpectedSequenceId() > 0
+                        ? applier.GetExpectedSequenceId() - 1
+                        : 0;
+                if (applied_batch_id == target->batch_id &&
+                    applied_seq == target->last_seq) {
+                    metric_timer.error = 0;
+                    return {AttemptDisposition::kSuccess,
+                            ErrorCode::OK,
+                            {.last_included_seq = target->last_seq,
+                             .last_included_batch_id = target->batch_id}};
+                }
+                return Invalid(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
+            }
+            const uint64_t remaining = target->batch_id - applied_batch_id;
+            max_batches = remaining < 1024 ? static_cast<size_t>(remaining)
+                                           : static_cast<size_t>(1024);
+        }
+        auto poll = reader.PollOnce(max_batches);
+        // Count batches applied even on polls that end with an error: reader
+        // can apply leading batches of a page before a later batch fails.
+        applied_batch_id += poll.applied_batches;
+        suffix_entries += poll.applied_entries;
+        if (hooks.on_progress && poll.applied_entries > 0) {
+            hooks.on_progress(progress_key, progress_base + suffix_entries);
+        }
         HAMetricManager::instance().update_snapshot_runtime([&](auto& metrics) {
             metrics.suffix_batches += poll.applied_batches;
             if (poll.durable_prefix_present)
@@ -200,6 +242,19 @@ AttemptResult ReplaySuffix(const std::string& cluster_id, HaKvBackend& backend,
                 std::max(metrics.compaction_floor, poll.compaction_floor);
         });
         if (poll.error != ErrorCode::OK) {
+            // Opt-in only: retry transient poll errors in place so the reader
+            // resumes from its current applied cursor instead of discarding
+            // snapshot/suffix progress. cancelled() bounds no-progress time.
+            if (hooks.on_progress && IsRetryableBackendError(poll.error)) {
+                if (hooks.retry_sleep) {
+                    hooks.retry_sleep(retry_backoff);
+                } else {
+                    std::this_thread::sleep_for(retry_backoff);
+                }
+                retry_backoff =
+                    std::min(retry_backoff * 2, std::chrono::milliseconds(500));
+                continue;
+            }
             return IsRetryableBackendError(poll.error)
                        ? Infrastructure(poll.error)
                        : Invalid(poll.error);
@@ -209,17 +264,24 @@ AttemptResult ReplaySuffix(const std::string& cluster_id, HaKvBackend& backend,
             // empty cluster.
             return Invalid(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
         }
-        const uint64_t applied = applier.GetExpectedSequenceId() - 1;
-        if (applied == poll.durable_prefix.last_seq) {
-            metric_timer.error = 0;
-            return {AttemptDisposition::kSuccess,
+        if (target == nullptr) {
+            const uint64_t applied = applier.GetExpectedSequenceId() - 1;
+            if (applied == poll.durable_prefix.last_seq) {
+                metric_timer.error = 0;
+                return {
+                    AttemptDisposition::kSuccess,
                     ErrorCode::OK,
                     {.last_included_seq = poll.durable_prefix.last_seq,
                      .last_included_batch_id = poll.durable_prefix.batch_id}};
+            }
         }
         if (poll.applied_entries == 0) {
+            if (target != nullptr && applied_batch_id >= target->batch_id) {
+                continue;
+            }
             return Invalid(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
         }
+        retry_backoff = std::chrono::milliseconds(50);
     }
 }
 
@@ -228,7 +290,9 @@ AttemptResult RestorePointer(
     SnapshotObjectStore& object_store, const std::string& snapshot_root,
     std::string_view pointer_bytes, StandbyMetadataStore& metadata,
     StandbySegmentRegistry& registry, OpLogApplier* supplied_applier,
-    const std::function<bool()>& cancelled) {
+    const std::function<bool()>& cancelled, const std::string& source_id,
+    const BatchOpLogSnapshotRestoreHooks& hooks,
+    const DurablePrefix* target_durable_prefix) {
     if (cancelled && cancelled()) return Invalid(ErrorCode::ETCD_CTX_CANCELLED);
     auto decoded_descriptor =
         ha::DecodeBatchOpLogSnapshotDescriptor(pointer_bytes);
@@ -367,6 +431,8 @@ AttemptResult RestorePointer(
                                  .last_seq = descriptor.last_included_seq};
     applier->Recover(baseline.last_seq);
 
+    uint64_t entries_restored = 0;
+    const std::string progress_key = "snap:" + descriptor.snapshot_id;
     for (size_t i = 0; i < manifest.object_chunks.size(); ++i) {
         if (cancelled && cancelled()) {
             return Invalid(ErrorCode::ETCD_CTX_CANCELLED);
@@ -407,14 +473,22 @@ AttemptResult RestorePointer(
                                           entry.metadata)) {
                 return Invalid();
             }
+            ++entries_restored;
+            if (hooks.on_progress && entries_restored % 1024 == 0) {
+                hooks.on_progress(progress_key, entries_restored);
+            }
+        }
+        if (hooks.on_progress) {
+            hooks.on_progress(progress_key, entries_restored);
         }
     }
 
     AttemptResult suffix;
     {
         ScopedVSegmentReplay vsegment_replay(*applier, vsegment_states);
-        suffix =
-            ReplaySuffix(cluster_id, backend, *applier, &baseline, cancelled);
+        suffix = ReplaySuffix(cluster_id, backend, *applier, &baseline,
+                              cancelled, source_id, hooks, progress_key,
+                              entries_restored, target_durable_prefix);
     }
     if (suffix.disposition != AttemptDisposition::kSuccess) {
         return suffix;
@@ -449,15 +523,16 @@ AttemptResult RestorePointer(
              .last_applied_batch_id = suffix.value.last_included_batch_id,
              .producer_view_version = descriptor.producer_view_version,
              .max_replica_id = live_max_replica_id,
-             .vsegment_partitions = ExportVSegmentStates(vsegment_states)}};
+             .vsegment_partitions = ExportVSegmentStates(vsegment_states),
+             .from_snapshot = true}};
 }
 
-AttemptResult RestoreCompleteOpLog(const std::string& cluster_id,
-                                   HaKvBackend& backend,
-                                   StandbyMetadataStore& metadata,
-                                   StandbySegmentRegistry& registry,
-                                   OpLogApplier* supplied_applier,
-                                   const std::function<bool()>& cancelled) {
+AttemptResult RestoreCompleteOpLog(
+    const std::string& cluster_id, HaKvBackend& backend,
+    StandbyMetadataStore& metadata, StandbySegmentRegistry& registry,
+    OpLogApplier* supplied_applier, const std::function<bool()>& cancelled,
+    const std::string& source_id, const BatchOpLogSnapshotRestoreHooks& hooks,
+    const DurablePrefix* target_durable_prefix) {
     if (cancelled && cancelled()) return Invalid(ErrorCode::ETCD_CTX_CANCELLED);
     std::unique_ptr<OpLogApplier> owned_applier;
     OpLogApplier* applier = supplied_applier;
@@ -467,7 +542,7 @@ AttemptResult RestoreCompleteOpLog(const std::string& cluster_id,
     }
     applier->Recover(0);
     applier->LoadSegmentRegistry({});
-    OpLogBatchStorage storage(cluster_id, backend);
+    OpLogBatchStorage storage(cluster_id, backend, source_id);
     DurablePrefix durable_prefix;
     const ErrorCode init_error = storage.InitDurablePrefix(durable_prefix);
     if (init_error != ErrorCode::OK) {
@@ -478,7 +553,9 @@ AttemptResult RestoreCompleteOpLog(const std::string& cluster_id,
     AttemptResult replay;
     {
         ScopedVSegmentReplay vsegment_replay(*applier, vsegment_states);
-        replay = ReplaySuffix(cluster_id, backend, *applier, nullptr, cancelled);
+        replay =
+            ReplaySuffix(cluster_id, backend, *applier, nullptr, cancelled,
+                         source_id, hooks, "full", 0, target_durable_prefix);
     }
     if (replay.disposition != AttemptDisposition::kSuccess) {
         return replay;
@@ -499,18 +576,24 @@ AttemptResult RestoreCompleteOpLog(const std::string& cluster_id,
 
 BatchOpLogSnapshotProvider::BatchOpLogSnapshotProvider(
     std::string cluster_id, HaKvBackend& backend,
-    SnapshotObjectStore& object_store, std::string snapshot_root)
+    SnapshotObjectStore& object_store, std::string snapshot_root,
+    std::string source_id, std::shared_ptr<SnapshotVersionGuard> version_guard,
+    std::string lock_file_path)
     : cluster_id_(std::move(cluster_id)),
       backend_(backend),
       object_store_(object_store),
-      snapshot_root_(std::move(snapshot_root)) {}
+      snapshot_root_(std::move(snapshot_root)),
+      source_id_(std::move(source_id)),
+      version_guard_(std::move(version_guard)),
+      lock_file_path_(std::move(lock_file_path)) {}
 
 tl::expected<BatchOpLogSnapshotRestoreResult, ErrorCode>
-BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
-                                            StandbySegmentRegistry& registry,
-                                            OpLogApplier* applier,
-                                            uint64_t minimum_snapshot_batch,
-                                            std::function<bool()> cancelled) {
+BatchOpLogSnapshotProvider::RestoreBaseline(
+    StandbyMetadataStore& metadata, StandbySegmentRegistry& registry,
+    OpLogApplier* applier, uint64_t minimum_snapshot_batch,
+    std::function<bool()> cancelled,
+    const BatchOpLogSnapshotRestoreHooks& hooks,
+    const DurablePrefix* target_durable_prefix) {
     HAMetricManager::SnapshotOperationTimer metric_timer(
         HAMetricManager::SnapshotOperation::Bootstrap);
     metadata.Clear();
@@ -519,7 +602,18 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
         snapshot_root_.empty()) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
-    OpLogBatchStorage storage(cluster_id_, backend_);
+
+    // Stream-level shared flock spanning pointer fetch until snapshot restore
+    // completes (separate fd per call, LOCK_SH blocking, never nested).
+    SnapshotFlockGuard flock_guard;
+    if (!lock_file_path_.empty()) {
+        const ErrorCode lock_err =
+            SnapshotFlockGuard::AcquireShared(lock_file_path_, flock_guard);
+        if (lock_err != ErrorCode::OK) {
+            return tl::make_unexpected(lock_err);
+        }
+    }
+    OpLogBatchStorage storage(cluster_id_, backend_, source_id_);
     uint64_t floor = 0;
     const auto floor_error = storage.ReadCompactionFloor(floor);
     if (floor_error != ErrorCode::OK &&
@@ -534,16 +628,20 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
         });
     }
 
-    for (const std::string& pointer_key :
-         {ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_),
-          ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_)}) {
+    const std::string latest_key =
+        ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_, source_id_);
+    const std::string fallback_key =
+        ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_, source_id_);
+    if (latest_key.empty() || fallback_key.empty()) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    for (const std::string& pointer_key : {latest_key, fallback_key}) {
         if (cancelled && cancelled())
             return tl::make_unexpected(ErrorCode::ETCD_CTX_CANCELLED);
         std::string pointer_bytes;
         const ErrorCode pointer_error =
             backend_.Get(pointer_key, pointer_bytes);
-        const bool latest =
-            pointer_key == ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_);
+        const bool latest = pointer_key == latest_key;
         if (pointer_error == ErrorCode::ETCD_KEY_NOT_EXIST) {
             HAMetricManager::instance().update_snapshot_runtime(
                 [&](auto& metrics) {
@@ -571,9 +669,17 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
             descriptor->last_included_batch_id < minimum_snapshot_batch) {
             continue;
         }
-        auto attempt = RestorePointer(cluster_id_, backend_, object_store_,
-                                      snapshot_root_, pointer_bytes, metadata,
-                                      registry, applier, cancelled);
+        // Pin this snapshot version against in-process GC for the whole
+        // artifact read + suffix replay attempt (RAII released on exit).
+        std::optional<SnapshotVersionGuard::SharedPin> read_pin;
+        if (version_guard_) {
+            read_pin.emplace(
+                version_guard_->AcquireShared(descriptor->snapshot_id));
+        }
+        auto attempt =
+            RestorePointer(cluster_id_, backend_, object_store_, snapshot_root_,
+                           pointer_bytes, metadata, registry, applier,
+                           cancelled, source_id_, hooks, target_durable_prefix);
         if (attempt.disposition == AttemptDisposition::kSuccess) {
             return metric_timer.Success(attempt.value);
         }
@@ -586,13 +692,18 @@ BatchOpLogSnapshotProvider::RestoreBaseline(StandbyMetadataStore& metadata,
         if (attempt.disposition == AttemptDisposition::kInfrastructure) {
             return tl::make_unexpected(attempt.error);
         }
+        LOG(WARNING) << "Snapshot pointer rejected, will try next pointer or "
+                        "full OpLog replay: source="
+                     << source_id_ << ", pointer_key=" << pointer_key
+                     << ", err=" << toString(attempt.error);
     }
 
     if (minimum_snapshot_batch != 0) {
         return tl::make_unexpected(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
     }
-    auto full_replay = RestoreCompleteOpLog(cluster_id_, backend_, metadata,
-                                            registry, applier, cancelled);
+    auto full_replay = RestoreCompleteOpLog(
+        cluster_id_, backend_, metadata, registry, applier, cancelled,
+        source_id_, hooks, target_durable_prefix);
     if (full_replay.disposition != AttemptDisposition::kSuccess) {
         metadata.Clear();
         registry.Clear();

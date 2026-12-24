@@ -63,6 +63,10 @@
 #include "ha/oplog/oplog_applier.h"
 #include "ha/oplog/oplog_batch_standby_reader.h"
 #include "hot_standby_service.h"
+#include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
+#include "ha/snapshot/batch_oplog/batch_oplog_stream_compactor.h"
+#include "ha/snapshot/batch_oplog/metadata.h"
+#include "ha/snapshot/batch_oplog/snapshot_file_lock.h"
 #include "ha/snapshot/object/snapshot_object_store.h"
 #include "types.h"
 #include "common/zstd_util.h"
@@ -620,6 +624,12 @@ MasterService::MasterService(const MasterServiceConfig& config)
       oplog_batch_max_entries_(config.oplog_batch_max_entries),
       restore_repair_durable_timeout_ms_(
           config.restore_repair_durable_timeout_ms),
+      enable_oplog_snapshot_(config.enable_oplog_snapshot),
+      snapshot_chunk_object_count_(config.snapshot_chunk_object_count),
+      snapshot_interval_seconds_(config.snapshot_interval_seconds),
+      snapshot_object_store_type_(config.snapshot_object_store_type),
+      enable_stream_snapshot_gc_(config.enable_stream_snapshot_gc),
+      stream_snapshot_gc_max_prefixes_(config.stream_snapshot_gc_max_prefixes),
       cluster_id_(config.cluster_id),
       master_id_(config.master_id),
       cvm_http_port_(config.cvm_http_port),
@@ -4951,6 +4961,7 @@ ErrorCode MasterService::CheckVSegmentServiceability(
     return ErrorCode::OK;  // Named Partitions use explicit PartitionRoute.
 }
 MasterService::~MasterService() {
+    StopStreamSnapshotCompactor();
     // Join the vsegment background init thread BEFORE stopping the oplog
     // writer（首次全量 sweep 逐 partition 使用 ordered_oplog_writer_ 构造
     // committer，须先 join 再 Stop，避免 stop 后使用）。持 spawn 锁防御并发
@@ -5063,7 +5074,60 @@ void MasterService::SetBatchOpLogTerminalCallback(
 }
 
 void MasterService::StopBatchOpLogWriter() {
+    StopStreamSnapshotCompactor();
     if (ordered_oplog_writer_) ordered_oplog_writer_->Stop();
+}
+
+void MasterService::StartStreamSnapshotCompactor() {
+    const bool per_master_streams = enable_ha_ && ha_backend_type_ == "etcd" &&
+                                    !master_id_.empty() && !cluster_id_.empty();
+    if (!enable_oplog_snapshot_ || !per_master_streams ||
+        !batch_oplog_kv_backend_ || snapshot_chunk_object_count_ == 0) {
+        return;
+    }
+    std::lock_guard<std::mutex> lock(stream_snapshot_compactor_mutex_);
+    if (stream_snapshot_compactor_) {
+        return;
+    }
+    try {
+        auto store = SnapshotObjectStore::Create(
+            ParseSnapshotObjectStoreType(snapshot_object_store_type_));
+        BatchOpLogStreamCompactorGcOptions gc_opts;
+        gc_opts.enabled = enable_stream_snapshot_gc_;
+        gc_opts.max_prefixes_per_round = stream_snapshot_gc_max_prefixes_;
+        gc_opts.version_guard = stream_snapshot_guard_;
+        auto compactor = std::make_unique<BatchOpLogStreamCompactor>(
+            *batch_oplog_kv_backend_, *store, cluster_id_, master_id_,
+            snapshot_interval_seconds_, snapshot_chunk_object_count_, {},
+            gc_opts);
+        compactor->Start();
+        stream_snapshot_object_store_ = std::move(store);
+        stream_snapshot_compactor_ = std::move(compactor);
+        LOG(INFO) << "Started per-stream OpLog snapshot compactor: master_id="
+                  << master_id_
+                  << ", interval_sec=" << snapshot_interval_seconds_;
+    } catch (const std::exception& e) {
+        LOG(WARNING) << "Failed to start stream snapshot compactor: "
+                     << e.what();
+    } catch (...) {
+        LOG(WARNING) << "Failed to start stream snapshot compactor: unknown "
+                        "error";
+    }
+}
+
+void MasterService::StopStreamSnapshotCompactor() {
+    std::unique_ptr<BatchOpLogStreamCompactor> compactor;
+    std::unique_ptr<SnapshotObjectStore> store;
+    {
+        std::lock_guard<std::mutex> lock(stream_snapshot_compactor_mutex_);
+        compactor = std::move(stream_snapshot_compactor_);
+        store = std::move(stream_snapshot_object_store_);
+    }
+    if (compactor) {
+        compactor->Stop();
+        compactor.reset();
+    }
+    store.reset();
 }
 
 TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {
@@ -8131,6 +8195,7 @@ void MasterService::ActivateServing() {
         return;
     }
     LOG(INFO) << "Restore lifecycle -> Serving";
+    StartStreamSnapshotCompactor();
 }
 
 bool MasterService::AdmitsBusinessWorkers() const {
@@ -17427,8 +17492,285 @@ ErrorCode MasterService::RecoverStateFromOpLogStream(
     // 按越窗同语义返回（不定局），调用方回退旧语义并下轮 heartbeat
     // 自然重试。
     constexpr auto kMaxReplayWallClock = std::chrono::seconds(30);
-    const auto replay_deadline =
+    auto replay_deadline =
         std::chrono::steady_clock::now() + kMaxReplayWallClock;
+
+    const bool per_master_streams = enable_ha_ && ha_backend_type_ == "etcd" &&
+                                    !master_id_.empty() && !cluster_id_.empty();
+    if (enable_oplog_snapshot_ && per_master_streams &&
+        !ha::BuildBatchOpLogSnapshotRoot(cluster_id_, source_id).empty()) {
+        const std::string snapshot_root =
+            ha::BuildBatchOpLogSnapshotRoot(cluster_id_, source_id);
+        const auto now_fn = [this] {
+            return oplog_recovery_now_for_testing_
+                       ? oplog_recovery_now_for_testing_()
+                       : std::chrono::steady_clock::now();
+        };
+        const auto sleep_for_fn = [this](std::chrono::milliseconds duration) {
+            if (oplog_recovery_sleep_for_testing_) {
+                oplog_recovery_sleep_for_testing_(duration);
+            } else {
+                std::this_thread::sleep_for(duration);
+            }
+        };
+        const auto is_transient_error = [](ErrorCode error) {
+            return error == ErrorCode::ETCD_OPERATION_ERROR ||
+                   error == ErrorCode::ETCD_CTX_CANCELLED;
+        };
+        // The 30s budget bounds only continuous time WITHOUT forward progress
+        // (transient retries / stalls). Healthy replay keeps resetting
+        // last_progress via on_progress and is never cut off by total runtime.
+        auto last_progress = now_fn();
+        std::chrono::milliseconds backoff{50};
+        auto budget_exhausted = [&] {
+            return now_fn() - last_progress > kMaxReplayWallClock;
+        };
+        auto note_progress = [&] {
+            last_progress = now_fn();
+            backoff = std::chrono::milliseconds(50);
+        };
+        auto next_backoff = [&] {
+            sleep_for_fn(backoff);
+            backoff = std::min(backoff * 2, std::chrono::milliseconds(500));
+        };
+        auto fail_retryable_empty = [&]() -> ErrorCode {
+            objects.clear();
+            segments.clear();
+            vsegment_partitions.clear();
+            stream_present = false;
+            return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+        };
+
+        OpLogBatchStorage storage(cluster_id_, *batch_oplog_kv_backend_,
+                                  source_id);
+        DurablePrefix durable_prefix;
+        ErrorCode dp_err = ErrorCode::OK;
+        for (;;) {
+            if (budget_exhausted()) {
+                LOG(WARNING) << "Snapshot oplog recovery: budget exhausted "
+                                "reading durable prefix, source="
+                             << source_id;
+                return fail_retryable_empty();
+            }
+            dp_err = storage.ReadDurablePrefix(durable_prefix);
+            if (!is_transient_error(dp_err)) break;
+            LOG(WARNING) << "Snapshot oplog recovery: transient durable prefix "
+                            "error (retrying), source="
+                         << source_id << ", err=" << toString(dp_err);
+            next_backoff();
+        }
+        if (dp_err == ErrorCode::OK) {
+            note_progress();
+            uint64_t compaction_floor = 0;
+            ErrorCode floor_err = ErrorCode::OK;
+            for (;;) {
+                if (budget_exhausted()) {
+                    LOG(WARNING) << "Snapshot oplog recovery: budget exhausted "
+                                    "reading compaction floor, source="
+                                 << source_id;
+                    return fail_retryable_empty();
+                }
+                floor_err = storage.ReadCompactionFloor(compaction_floor);
+                if (!is_transient_error(floor_err)) break;
+                LOG(WARNING) << "Snapshot oplog recovery: transient floor read "
+                                "error (retrying), source="
+                             << source_id << ", err=" << toString(floor_err);
+                next_backoff();
+            }
+            if (floor_err != ErrorCode::OK &&
+                floor_err != ErrorCode::ETCD_KEY_NOT_EXIST) {
+                LOG(WARNING)
+                    << "Snapshot oplog recovery: unreadable compaction "
+                       "floor, refusing unpruned replay fallback, "
+                       "source="
+                    << source_id << ", err=" << toString(floor_err);
+                return fail_retryable_empty();
+            }
+            note_progress();
+            const bool floor_present = (floor_err == ErrorCode::OK);
+
+            // Dual outer bounds (see comment below):
+            //  - at most kMaxNoNewProgressFailedAttempts consecutive failed
+            //    attempts without exceeding any baseline path's high-water;
+            //  - at most kMaxTotalProviderAttempts total attempts as an
+            //  absolute
+            //    backstop even if etcd pointers keep rotating to new snapshots.
+            // Single-attempt local stalls (including inner transient retries)
+            // are bounded by kMaxReplayWallClock via last_local_progress.
+            constexpr int kMaxNoNewProgressFailedAttempts = 8;
+            constexpr int kMaxTotalProviderAttempts = 64;
+            std::unordered_map<std::string, uint64_t> high_water;
+            int no_new_progress_failures = 0;
+            int total_attempts = 0;
+            auto store_open_fail_since =
+                std::optional<std::chrono::steady_clock::time_point>{};
+            auto last_local_progress = now_fn();
+
+            for (;;) {
+                if (no_new_progress_failures >=
+                        kMaxNoNewProgressFailedAttempts ||
+                    total_attempts >= kMaxTotalProviderAttempts) {
+                    LOG(WARNING)
+                        << "Snapshot oplog recovery: attempt budget exhausted, "
+                           "source="
+                        << source_id << ", no_new_progress_failures="
+                        << no_new_progress_failures
+                        << ", total_attempts=" << total_attempts;
+                    return fail_retryable_empty();
+                }
+
+                std::unique_ptr<SnapshotObjectStore> owned_store;
+                SnapshotObjectStore* store =
+                    snapshot_object_store_for_testing_.get();
+                if (store == nullptr) {
+                    try {
+                        owned_store = SnapshotObjectStore::Create(
+                            ParseSnapshotObjectStoreType(
+                                snapshot_object_store_type_));
+                        store = owned_store.get();
+                        store_open_fail_since.reset();
+                    } catch (const std::exception& e) {
+                        LOG(WARNING) << "Snapshot oplog recovery: cannot open "
+                                        "snapshot store (retrying), source="
+                                     << source_id << ": " << e.what();
+                        const auto open_now = now_fn();
+                        if (!store_open_fail_since.has_value()) {
+                            store_open_fail_since = open_now;
+                        } else if (open_now - *store_open_fail_since >
+                                   kMaxReplayWallClock) {
+                            return fail_retryable_empty();
+                        }
+                        next_backoff();
+                        continue;
+                    }
+                }
+
+                // Fresh temporary state on every attempt: failed restores leave
+                // no partial objects, segments, weights or VSegments behind.
+                // Re-downloaded prefix sections/chunks reset the local stall
+                // timer (so slow re-download never gets falsely killed), but
+                // only positions above a path's historical high-water reset
+                // the cross-attempt no-new-progress failure counter.
+                bool attempt_made_new_progress = false;
+                last_local_progress = now_fn();
+                StandbyMetadataStore snap_metadata;
+                StandbySegmentRegistry snap_registry;
+                OpLogApplier snap_applier(&snap_metadata, cluster_id_);
+                const std::string lock_path =
+                    BuildLocalStreamLockPath(*store, snapshot_root);
+                BatchOpLogSnapshotProvider provider(
+                    cluster_id_, *batch_oplog_kv_backend_, *store,
+                    snapshot_root, source_id, stream_snapshot_guard_,
+                    lock_path);
+                BatchOpLogSnapshotRestoreHooks hooks;
+                hooks.on_progress = [&](const std::string& path_key,
+                                        uint64_t position) {
+                    last_local_progress = now_fn();
+                    auto it = high_water.find(path_key);
+                    if (it == high_water.end() || position > it->second) {
+                        high_water[path_key] = position;
+                        attempt_made_new_progress = true;
+                        backoff = std::chrono::milliseconds(50);
+                    }
+                };
+                hooks.retry_sleep =
+                    [&sleep_for_fn](std::chrono::milliseconds duration) {
+                        sleep_for_fn(duration);
+                    };
+                ++total_attempts;
+                auto restored = provider.RestoreBaseline(
+                    snap_metadata, snap_registry, &snap_applier, 0,
+                    [&] {
+                        return now_fn() - last_local_progress >
+                               kMaxReplayWallClock;
+                    },
+                    hooks);
+                if (restored) {
+                    snap_metadata.Snapshot(objects);
+                    segments =
+                        snap_applier.GetSegmentRegistry().GetAllSegments();
+                    vsegment_partitions =
+                        std::move(restored->vsegment_partitions);
+                    stream_present = true;
+                    LOG(INFO)
+                        << "snapshot oplog recovery: from_snapshot="
+                        << restored->from_snapshot << ", source=" << source_id
+                        << ", snapshot_batch="
+                        << restored->last_included_batch_id
+                        << ", applied_batch=" << restored->last_applied_batch_id
+                        << ", objects=" << objects.size()
+                        << ", segments=" << segments.size()
+                        << ", vsegment_partitions="
+                        << vsegment_partitions.size() << ", elapsed_ms="
+                        << std::chrono::duration_cast<
+                               std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now() - replay_t0)
+                               .count();
+                    return ErrorCode::OK;
+                }
+
+                const ErrorCode restore_err = restored.error();
+                if (is_transient_error(restore_err)) {
+                    const bool stalled_out =
+                        (now_fn() - last_local_progress) > kMaxReplayWallClock;
+                    if (attempt_made_new_progress) {
+                        no_new_progress_failures = 0;
+                    } else {
+                        ++no_new_progress_failures;
+                    }
+                    if (stalled_out ||
+                        no_new_progress_failures >=
+                            kMaxNoNewProgressFailedAttempts ||
+                        total_attempts >= kMaxTotalProviderAttempts) {
+                        LOG(WARNING)
+                            << "Snapshot oplog recovery: transient restore "
+                               "budget exhausted, source="
+                            << source_id << ", stalled_out=" << stalled_out
+                            << ", no_new_progress_failures="
+                            << no_new_progress_failures
+                            << ", total_attempts=" << total_attempts;
+                        return fail_retryable_empty();
+                    }
+                    LOG(WARNING)
+                        << "Snapshot oplog recovery: transient snapshot/etcd "
+                           "error (retrying), source="
+                        << source_id << ", err=" << toString(restore_err)
+                        << ", no_new_progress_failures="
+                        << no_new_progress_failures;
+                    next_backoff();
+                    continue;
+                }
+
+                // Non-transient provider failure (e.g. stricter snapshot or
+                // replica-id validation, corrupt snapshot + failed full
+                // replay). Without a floor, full OpLog history is intact and
+                // the original poll loop is strictly more permissive: fall
+                // back to it from a clean start.
+                if (!floor_present) {
+                    LOG(WARNING)
+                        << "Snapshot oplog recovery: provider failed "
+                           "non-transiently without compaction floor, "
+                           "falling back to full OpLog replay: source="
+                        << source_id << ", err=" << toString(restore_err);
+                    break;
+                }
+                // A compaction floor exists: falling back could read pruned or
+                // partial history. Return retryable INCOMPLETE with empty
+                // outputs so callers (including OrchestrateRingAdoptions)
+                // retry instead of finalizing empty state.
+                LOG(WARNING) << "Snapshot oplog recovery: provider failed with "
+                                "compaction floor present, refusing replay "
+                                "fallback: source="
+                             << source_id << ", err=" << toString(restore_err);
+                return fail_retryable_empty();
+            }
+        }
+        // durable_prefix absent (or non-transient unreadable): fall through to
+        // the legacy poll loop so absent-stream / legacy behavior is preserved.
+        replay_deadline =
+            std::chrono::steady_clock::now() + kMaxReplayWallClock;
+    }
+
     bool prefix_seen = false;
     for (int round = 0; round < kMaxPollRounds; ++round) {
         auto poll = reader.PollOnce();
@@ -17437,6 +17779,14 @@ ErrorCode MasterService::RecoverStateFromOpLogStream(
                          << source_id << ", err=" << toString(poll.error)
                          << " (stream may be compacted beyond retention)";
             return poll.error;
+        }
+        if (poll.disposition ==
+            OpLogBatchStandbyPollDisposition::REBOOTSTRAP_REQUIRED) {
+            LOG(WARNING) << "OpLog replay: compaction floor exceeds cursor "
+                            "(rebootstrap required), source="
+                         << source_id
+                         << ", compaction_floor=" << poll.compaction_floor;
+            return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
         }
         if (poll.disposition == OpLogBatchStandbyPollDisposition::RETRYABLE) {
             if (std::chrono::steady_clock::now() > replay_deadline) {

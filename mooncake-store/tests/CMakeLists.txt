@@ -478,6 +478,10 @@ add_ha_test(batch_oplog_pruning_coordinator_test
 add_ha_test(batch_oplog_snapshot_gc_test ha/snapshot/batch_oplog/gc_test.cpp)
 add_ha_test(batch_oplog_snapshot_coordinator_test
             ha/snapshot/batch_oplog/coordinator_test.cpp)
+add_ha_test(batch_oplog_stream_compactor_test
+            ha/snapshot/batch_oplog/stream_compactor_test.cpp)
+add_ha_test(batch_oplog_stream_snapshot_gc_test
+            ha/snapshot/batch_oplog/stream_gc_test.cpp)
 add_ha_test(batch_oplog_snapshot_promotion_test
             ha/snapshot/batch_oplog/promotion_test.cpp)
 add_ha_test(batch_oplog_snapshot_rebootstrap_test

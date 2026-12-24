@@ -33,6 +33,9 @@ class WrappedMasterService {
     void SetBatchOpLogTerminalCallback(
         OrderedOpLogWriter::TerminalCallback callback);
     void StopBatchOpLogWriter();
+    // Start the per-master stream snapshot compactor after serving begins
+    // (idempotent; internal supervisor hook, not an RPC endpoint).
+    void StartStreamSnapshotCompactor();
     void StopHttpMetadataCleanup();
     // Restore lifecycle hooks (RFC #4700, slice 1). Serving means "committed
     // to normal operation, restore refused from here on", not "already

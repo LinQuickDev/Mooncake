@@ -212,6 +212,12 @@ class CapabilityDrivenStandbyController final : public StandbyController {
                 std::lock_guard<std::mutex> lock(state_mutex_);
                 last_standby_error_ = err;
             }
+            if (batch_oplog_snapshot_coordinator_ && !sources.empty() &&
+                !IsUnpartitionedSingleSource(sources)) {
+                // Per-master streams snapshot per stream on serving masters;
+                // do not write global snapshots from multi-source standby.
+                batch_oplog_snapshot_coordinator_->Stop();
+            }
             NotifyRuntimeStateIfChanged();
             return err;
         }
@@ -250,13 +256,20 @@ class CapabilityDrivenStandbyController final : public StandbyController {
         }
         if (err == ErrorCode::OK) {
             if (batch_oplog_snapshot_coordinator_) {
-                try {
-                    batch_oplog_snapshot_coordinator_->Start();
-                } catch (const std::exception& error) {
-                    LOG(ERROR)
-                        << "Snapshot worker start failed: " << error.what();
-                    StopStandby();
-                    return ErrorCode::INTERNAL_ERROR;
+                if (!sources.empty() && !IsUnpartitionedSingleSource(sources)) {
+                    // Per-master partitioned streams are snapshotted per
+                    // stream by their serving masters, not by the legacy
+                    // global coordinator on Standby.
+                    batch_oplog_snapshot_coordinator_->Stop();
+                } else {
+                    try {
+                        batch_oplog_snapshot_coordinator_->Start();
+                    } catch (const std::exception& error) {
+                        LOG(ERROR)
+                            << "Snapshot worker start failed: " << error.what();
+                        StopStandby();
+                        return ErrorCode::INTERNAL_ERROR;
+                    }
                 }
             }
             NotifyRuntimeStateIfChanged();

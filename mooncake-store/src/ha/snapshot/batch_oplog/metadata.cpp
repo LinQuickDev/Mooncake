@@ -253,13 +253,48 @@ bool DecodeChunkDescriptor(const Json::Value& root, uint64_t expected_index,
     return true;
 }
 
+// Encodes a non-empty source_id into one injective path segment. Percent
+// itself is always escaped, so distinct source ids never collide and no
+// separator ('/' or '\\') can appear. ':' is kept so host:port matches the
+// per-source batch directory (/oplog/<cluster>/<source_id>/batches/...).
+std::string EncodeSourceIdComponent(std::string_view source_id) {
+    if (source_id.empty() || source_id == "." || source_id == "..") {
+        return {};
+    }
+    constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    out.reserve(source_id.size());
+    for (const unsigned char c : source_id) {
+        const bool unreserved = (c >= '0' && c <= '9') ||
+                                (c >= 'A' && c <= 'Z') ||
+                                (c >= 'a' && c <= 'z') || c == '-' ||
+                                c == '.' || c == '_' || c == '~' || c == ':';
+        if (unreserved) {
+            out.push_back(static_cast<char>(c));
+        } else {
+            out.push_back('%');
+            out.push_back(kHex[(c >> 4) & 0xF]);
+            out.push_back(kHex[c & 0xF]);
+        }
+    }
+    return out;
+}
+
 std::string BuildControlKey(const std::string& cluster_id,
-                            std::string_view name) {
+                            std::string_view name, std::string_view source_id) {
     std::string normalized = cluster_id;
     if (!NormalizeAndValidateClusterId(normalized) || normalized.empty()) {
         return {};
     }
-    return "/oplog/" + normalized + "/snapshot/" + std::string(name);
+    std::string prefix = "/oplog/" + normalized + "/";
+    if (!source_id.empty()) {
+        const std::string encoded = EncodeSourceIdComponent(source_id);
+        if (encoded.empty()) {
+            return {};
+        }
+        prefix += encoded + "/";
+    }
+    return prefix + "snapshot/" + std::string(name);
 }
 
 std::string BuildArtifactPrefix(const std::string& snapshot_root,
@@ -449,30 +484,43 @@ std::string BuildBatchOpLogSnapshotId(uint64_t last_included_batch_id,
            std::to_string(maintenance_lease_id);
 }
 
-std::string BuildBatchOpLogSnapshotRoot(const std::string& cluster_id) {
+std::string BuildBatchOpLogSnapshotRoot(const std::string& cluster_id,
+                                        std::string_view source_id) {
     std::string normalized = cluster_id;
     if (!NormalizeAndValidateClusterId(normalized) || normalized.empty()) {
         return {};
     }
-    return "mooncake_master_snapshot/" + normalized;
+    std::string root = "mooncake_master_snapshot/" + normalized;
+    if (!source_id.empty()) {
+        const std::string encoded = EncodeSourceIdComponent(source_id);
+        // Never place a stream root directly under the legacy global GC's
+        // <root>/batch-oplog/ orphan scan prefix.
+        if (encoded.empty() || encoded == "batch-oplog") {
+            return {};
+        }
+        root += "/" + encoded + "/snapshots";
+    }
+    return root;
 }
 
-std::string BuildBatchOpLogSnapshotMaintenanceKey(
-    const std::string& cluster_id) {
-    return BuildControlKey(cluster_id, "maintenance");
+std::string BuildBatchOpLogSnapshotMaintenanceKey(const std::string& cluster_id,
+                                                  std::string_view source_id) {
+    return BuildControlKey(cluster_id, "maintenance", source_id);
 }
 
-std::string BuildBatchOpLogSnapshotLatestKey(const std::string& cluster_id) {
-    return BuildControlKey(cluster_id, "latest");
+std::string BuildBatchOpLogSnapshotLatestKey(const std::string& cluster_id,
+                                             std::string_view source_id) {
+    return BuildControlKey(cluster_id, "latest", source_id);
 }
 
-std::string BuildBatchOpLogSnapshotFallbackKey(const std::string& cluster_id) {
-    return BuildControlKey(cluster_id, "fallback");
+std::string BuildBatchOpLogSnapshotFallbackKey(const std::string& cluster_id,
+                                               std::string_view source_id) {
+    return BuildControlKey(cluster_id, "fallback", source_id);
 }
 
 std::string BuildBatchOpLogSnapshotCompactionFloorKey(
-    const std::string& cluster_id) {
-    return BuildControlKey(cluster_id, "compaction_floor");
+    const std::string& cluster_id, std::string_view source_id) {
+    return BuildControlKey(cluster_id, "compaction_floor", source_id);
 }
 
 std::string BuildBatchOpLogSnapshotArtifactPrefix(

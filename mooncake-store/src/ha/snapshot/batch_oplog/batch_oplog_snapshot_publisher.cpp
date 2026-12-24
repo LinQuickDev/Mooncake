@@ -27,8 +27,11 @@ ErrorCode ReadPointer(HaKvBackend& backend, const std::string& key,
 }  // namespace
 
 BatchOpLogSnapshotPublisher::BatchOpLogSnapshotPublisher(HaKvBackend& backend,
-                                                         std::string cluster_id)
-    : backend_(backend), cluster_id_(std::move(cluster_id)) {}
+                                                         std::string cluster_id,
+                                                         std::string source_id)
+    : backend_(backend),
+      cluster_id_(std::move(cluster_id)),
+      source_id_(std::move(source_id)) {}
 
 ErrorCode BatchOpLogSnapshotPublisher::Publish(
     const SnapshotMaintenanceLease& lease, std::string_view descriptor_json,
@@ -60,12 +63,13 @@ ErrorCode BatchOpLogSnapshotPublisher::PublishImpl(
     }
 
     const std::string latest_key =
-        ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_);
+        ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_, source_id_);
     const std::string fallback_key =
-        ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_);
+        ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_, source_id_);
     const std::string maintenance_key =
-        ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster_id_);
-    if (latest_key.empty() || fallback_key.empty() || maintenance_key.empty()) {
+        ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster_id_, source_id_);
+    if (latest_key.empty() || fallback_key.empty() || maintenance_key.empty() ||
+        lease.lock_key() != maintenance_key) {
         return ErrorCode::INVALID_PARAMS;
     }
 

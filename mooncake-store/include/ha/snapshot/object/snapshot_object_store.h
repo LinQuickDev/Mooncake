@@ -147,6 +147,13 @@ class SnapshotObjectStore {
      */
     virtual std::string GetConnectionInfo() const = 0;
 
+    // Returns canonical base directory only for local filesystem backends;
+    // std::nullopt for S3 or other remote stores. Used to locate local IPC
+    // locks; absence forbids cross-process-unsafe reclamation.
+    virtual std::optional<std::string> LocalBasePath() const {
+        return std::nullopt;
+    }
+
     /**
      * @brief Factory method: create object store instance by type
      * @param type Object store type

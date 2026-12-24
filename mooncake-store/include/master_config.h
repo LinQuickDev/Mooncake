@@ -1499,6 +1499,8 @@ class MasterServiceConfig {
     bool weight_management_oplog_capability_confirmed = false;
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
+    bool enable_stream_snapshot_gc = false;
+    uint64_t stream_snapshot_gc_max_prefixes = 8;
     uint64_t snapshot_chunk_object_count = 1000000;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;

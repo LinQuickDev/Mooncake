@@ -1533,6 +1533,11 @@ int RunSupervisorLoop(const HABackendSpec& spec,
                                   if (activated) {
                                       metrics_reporter.SetRole("primary");
                                       metrics_reporter.Start();
+                                      // Per-master OpLog snapshot compaction
+                                      // starts only after self-recovery and
+                                      // serving start; failures only log.
+                                      wrapped_master_service
+                                          ->StartStreamSnapshotCompactor();
                                       if (wrapped_master_service
                                               ->StartSlotOwnerHeartbeat() !=
                                           ErrorCode::OK) {

@@ -12,7 +12,8 @@ class SnapshotMaintenanceLease {
    public:
     static constexpr int64_t kTtlSeconds = 30;
 
-    explicit SnapshotMaintenanceLease(std::string cluster_id);
+    explicit SnapshotMaintenanceLease(std::string cluster_id,
+                                      std::string source_id = std::string());
     ~SnapshotMaintenanceLease();
 
     SnapshotMaintenanceLease(const SnapshotMaintenanceLease&) = delete;
@@ -31,11 +32,13 @@ class SnapshotMaintenanceLease {
     // Keeps publisher transaction tests independent of a live etcd process.
     static std::unique_ptr<SnapshotMaintenanceLease> MakeForTesting(
         std::string cluster_id, std::string owner_token,
-        EtcdRevisionId lock_create_revision = 1);
+        EtcdRevisionId lock_create_revision = 1,
+        std::string source_id = std::string());
 
    private:
-    SnapshotMaintenanceLease(std::string cluster_id, std::string owner_token,
-                             bool testing, EtcdRevisionId create_revision);
+    SnapshotMaintenanceLease(std::string cluster_id, std::string source_id,
+                             std::string owner_token, bool testing,
+                             EtcdRevisionId create_revision);
 
     std::string cluster_id_;
     std::string lock_key_;

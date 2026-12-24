@@ -349,6 +349,56 @@ TEST(BatchOpLogSnapshotPublisherTest, RejectsCorruptFallback) {
     EXPECT_EQ(0u, backend.txn_count);
 }
 
+TEST(BatchOpLogSnapshotPublisherTest, PerSourcePointersAndLeasesAreIsolated) {
+    FakeBackend backend;
+    const std::string source_a = "host-a:50051";
+    const std::string source_b = "host-b:50051";
+    auto lease_a =
+        SnapshotMaintenanceLease::MakeForTesting("cluster", "101", 1, source_a);
+    auto lease_b =
+        SnapshotMaintenanceLease::MakeForTesting("cluster", "102", 2, source_b);
+    EXPECT_NE(lease_a->lock_key(), lease_b->lock_key());
+    ASSERT_EQ(ErrorCode::OK, backend.Put(lease_a->lock_key(), "101"));
+    backend.create_revisions[lease_a->lock_key()] = 1;
+    ASSERT_EQ(ErrorCode::OK, backend.Put(lease_b->lock_key(), "102"));
+    backend.create_revisions[lease_b->lock_key()] = 2;
+
+    BatchOpLogSnapshotPublisher publisher_a(backend, "cluster", source_a);
+    BatchOpLogSnapshotPublisher publisher_b(backend, "cluster", source_b);
+
+    // A lease for stream B cannot publish into stream A's namespace.
+    EXPECT_EQ(ErrorCode::INVALID_PARAMS,
+              publisher_a.Publish(*lease_b, MakeDescriptor(1, 102)));
+
+    ASSERT_EQ(ErrorCode::OK,
+              publisher_a.Publish(*lease_a, MakeDescriptor(1, 101)));
+    ASSERT_EQ(ErrorCode::OK,
+              publisher_b.Publish(*lease_b, MakeDescriptor(1, 102)));
+    ASSERT_TRUE(backend.values.contains(
+        ha::BuildBatchOpLogSnapshotLatestKey("cluster", source_a)));
+    ASSERT_TRUE(backend.values.contains(
+        ha::BuildBatchOpLogSnapshotLatestKey("cluster", source_b)));
+    EXPECT_NE(
+        backend
+            .values[ha::BuildBatchOpLogSnapshotLatestKey("cluster", source_a)],
+        backend
+            .values[ha::BuildBatchOpLogSnapshotLatestKey("cluster", source_b)]);
+    EXPECT_FALSE(backend.values.contains(
+        ha::BuildBatchOpLogSnapshotLatestKey("cluster")));
+
+    // Publish a second snapshot on A; A rotates fallback while B stays put.
+    std::optional<std::string> expected_fallback;
+    ASSERT_EQ(ErrorCode::OK,
+              publisher_a.Publish(*lease_a, MakeDescriptor(2, 101),
+                                  &expected_fallback));
+    ASSERT_TRUE(expected_fallback.has_value());
+    EXPECT_EQ(backend.values[ha::BuildBatchOpLogSnapshotFallbackKey("cluster",
+                                                                    source_a)],
+              *expected_fallback);
+    EXPECT_FALSE(backend.values.contains(
+        ha::BuildBatchOpLogSnapshotFallbackKey("cluster", source_b)));
+}
+
 #ifdef STORE_USE_ETCD
 TEST(BatchOpLogSnapshotPublisherTest, RealEtcdLeaseAndPublisherLifecycle) {
     constexpr char kEndpoints[] = "127.0.0.1:2379";

@@ -7,15 +7,18 @@
 
 namespace mooncake {
 
-SnapshotMaintenanceLease::SnapshotMaintenanceLease(std::string cluster_id)
+SnapshotMaintenanceLease::SnapshotMaintenanceLease(std::string cluster_id,
+                                                   std::string source_id)
     : cluster_id_(std::move(cluster_id)),
-      lock_key_(ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster_id_)) {}
+      lock_key_(
+          ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster_id_, source_id)) {}
 
 SnapshotMaintenanceLease::SnapshotMaintenanceLease(
-    std::string cluster_id, std::string owner_token, bool testing,
-    EtcdRevisionId create_revision)
+    std::string cluster_id, std::string source_id, std::string owner_token,
+    bool testing, EtcdRevisionId create_revision)
     : cluster_id_(std::move(cluster_id)),
-      lock_key_(ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster_id_)),
+      lock_key_(
+          ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster_id_, source_id)),
       owner_token_(std::move(owner_token)),
       lock_create_revision_(create_revision),
       testing_(testing),
@@ -26,11 +29,12 @@ SnapshotMaintenanceLease::~SnapshotMaintenanceLease() { (void)Release(); }
 std::unique_ptr<SnapshotMaintenanceLease>
 SnapshotMaintenanceLease::MakeForTesting(std::string cluster_id,
                                          std::string owner_token,
-                                         EtcdRevisionId create_revision) {
+                                         EtcdRevisionId create_revision,
+                                         std::string source_id) {
     return std::unique_ptr<SnapshotMaintenanceLease>(
-        new SnapshotMaintenanceLease(std::move(cluster_id),
-                                     std::move(owner_token), true,
-                                     create_revision));
+        new SnapshotMaintenanceLease(
+            std::move(cluster_id), std::move(source_id), std::move(owner_token),
+            true, create_revision));
 }
 
 ErrorCode SnapshotMaintenanceLease::Acquire() {

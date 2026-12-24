@@ -52,6 +52,10 @@ class LocalFileSnapshotObjectStore final : public SnapshotObjectStore {
 
     std::string GetConnectionInfo() const override;
 
+    std::optional<std::string> LocalBasePath() const override {
+        return base_path_.string();
+    }
+
    private:
     fs::path KeyToPath(const std::string& key) const;
     tl::expected<void, std::string> EnsureDirectoryExists(

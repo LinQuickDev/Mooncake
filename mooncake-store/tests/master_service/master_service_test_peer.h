@@ -46,6 +46,24 @@ class MasterServiceTestPeer {
     ErrorCode SetBatchOpLogBackendForTesting(
         std::shared_ptr<HaKvBackend> backend);
 
+    void SetSnapshotObjectStoreForTesting(
+        std::shared_ptr<SnapshotObjectStore> store) {
+        service_.snapshot_object_store_for_testing_ = std::move(store);
+    }
+
+    bool HasStreamSnapshotCompactorForTesting() const {
+        std::lock_guard<std::mutex> lock(
+            service_.stream_snapshot_compactor_mutex_);
+        return service_.stream_snapshot_compactor_ != nullptr;
+    }
+
+    void SetOpLogRecoveryClockAndSleepForTesting(
+        std::function<std::chrono::steady_clock::time_point()> now_fn,
+        std::function<void(std::chrono::milliseconds)> sleep_fn) {
+        service_.oplog_recovery_now_for_testing_ = std::move(now_fn);
+        service_.oplog_recovery_sleep_for_testing_ = std::move(sleep_fn);
+    }
+
     void SetBatchOpLogWriterFactoryForTesting(
         MasterService::BatchOpLogWriterFactory factory);
 

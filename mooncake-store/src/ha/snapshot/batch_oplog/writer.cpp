@@ -56,6 +56,50 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
     HotStandbyService& standby, BatchOpLogSnapshotCapture& capture,
     const std::string& snapshot_root, const std::string& snapshot_id,
     size_t chunk_object_count, int64_t created_at_ms) {
+    return WriteImpl(
+        capture.last_included_seq, capture.last_included_batch_id,
+        capture.producer_view_version, capture.segments,
+        capture.weight_metadata, capture.object_storage,
+        capture.vsegment_partitions, snapshot_root, snapshot_id,
+        chunk_object_count, created_at_ms,
+        [&standby, &capture](size_t count,
+                             std::vector<StandbyObjectEntry>& out) {
+            return standby.CopyNextBatchOpLogSnapshotChunk(count, capture, out);
+        },
+        [&capture] { return capture.done(); },
+        [&standby, &capture] { standby.EndBatchOpLogSnapshotCapture(capture); },
+        {});
+}
+
+tl::expected<std::string, std::string>
+BatchOpLogSnapshotWriter::WriteMaterialized(
+    const BatchOpLogSnapshotMaterializedData& data,
+    const std::string& snapshot_root, const std::string& snapshot_id,
+    size_t chunk_object_count, int64_t created_at_ms,
+    std::function<bool(size_t, std::vector<StandbyObjectEntry>&)> next_chunk,
+    std::function<bool()> chunk_done, std::function<bool()> cancelled) {
+    return WriteImpl(
+        data.last_included_seq, data.last_included_batch_id,
+        data.producer_view_version, data.segments, data.weight_metadata,
+        data.object_storage, data.vsegment_partitions, snapshot_root,
+        snapshot_id, chunk_object_count, created_at_ms, next_chunk, chunk_done,
+        [] {}, cancelled);
+}
+
+tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::WriteImpl(
+    uint64_t last_included_seq, uint64_t last_included_batch_id,
+    ViewVersionId producer_view_version,
+    const std::vector<StandbySegmentInfo>& segments,
+    const WeightMetadataSnapshot& weight_metadata,
+    const ObjectReplicaSnapshot& object_storage,
+    const std::vector<vsegment::PartitionVSegmentSnapshot>& vsegment_partitions,
+    const std::string& snapshot_root, const std::string& snapshot_id,
+    size_t chunk_object_count, int64_t created_at_ms,
+    const std::function<bool(size_t, std::vector<StandbyObjectEntry>&)>&
+        next_chunk,
+    const std::function<bool()>& chunk_done,
+    const std::function<void()>& end_capture,
+    const std::function<bool()>& cancelled) {
     HAMetricManager::SnapshotOperationTimer metric_timer(
         HAMetricManager::SnapshotOperation::Upload);
     bool capture_active = true;
@@ -63,15 +107,15 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
     const std::string prefix =
         ha::BuildBatchOpLogSnapshotArtifactPrefix(snapshot_root, snapshot_id);
 
-    auto end_capture = [&] {
+    auto end_capture_once = [&] {
         if (capture_active) {
-            standby.EndBatchOpLogSnapshotCapture(capture);
+            end_capture();
             capture_active = false;
         }
     };
     auto fail =
         [&](std::string error) -> tl::expected<std::string, std::string> {
-        end_capture();
+        end_capture_once();
         if (candidate_touched) {
             auto cleanup = object_store_.DeleteObjectsWithPrefix(prefix);
             if (!cleanup) {
@@ -83,12 +127,11 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
     };
 
     const std::string expected_id_prefix =
-        std::to_string(capture.last_included_batch_id) + "-";
+        std::to_string(last_included_batch_id) + "-";
     if (prefix.empty() || !snapshot_id.starts_with(expected_id_prefix) ||
-        (capture.last_included_seq == 0) !=
-            (capture.last_included_batch_id == 0) ||
-        capture.producer_view_version < 0 || chunk_object_count == 0 ||
-        created_at_ms < 0) {
+        (last_included_seq == 0) != (last_included_batch_id == 0) ||
+        producer_view_version < 0 || chunk_object_count == 0 ||
+        created_at_ms < 0 || !next_chunk || !chunk_done) {
         return fail("Invalid batch OpLog snapshot writer arguments");
     }
 
@@ -103,15 +146,14 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
     }
 
     ha::BatchOpLogSnapshotManifest manifest;
-    const bool has_weight_state =
-        capture.weight_metadata != WeightMetadataSnapshot{} ||
-        capture.object_storage.target.has_value();
-    const bool has_vsegment_state = !capture.vsegment_partitions.empty();
+    const bool has_weight_state = weight_metadata != WeightMetadataSnapshot{} ||
+                                  object_storage.target.has_value();
+    const bool has_vsegment_state = !vsegment_partitions.empty();
     if (has_weight_state) {
         manifest.schema_version = ha::kBatchOpLogWeightSnapshotSchemaVersion;
         manifest.snapshot_format = ha::kBatchOpLogWeightSnapshotFormat;
     }
-    if (capture.object_storage.target) {
+    if (object_storage.target) {
         manifest.schema_version = ha::kBatchOpLogObjectSnapshotSchemaVersion;
         manifest.snapshot_format = ha::kBatchOpLogObjectSnapshotFormat;
     }
@@ -121,31 +163,30 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
         manifest.snapshot_format = ha::kBatchOpLogVSegmentSnapshotFormat;
     }
     manifest.snapshot_id = snapshot_id;
-    manifest.last_included_seq = capture.last_included_seq;
-    manifest.last_included_batch_id = capture.last_included_batch_id;
-    manifest.producer_view_version = capture.producer_view_version;
+    manifest.last_included_seq = last_included_seq;
+    manifest.last_included_batch_id = last_included_batch_id;
+    manifest.producer_view_version = producer_view_version;
 
     const std::string segments_key =
         ha::BuildBatchOpLogSnapshotSegmentsKey(snapshot_root, snapshot_id);
-    auto segments = EncodeBatchOpLogSnapshotSegments(capture.segments);
+    auto encoded_segments = EncodeBatchOpLogSnapshotSegments(segments);
     manifest.segments = {
         .key = segments_key,
-        .stored_size = segments.size(),
-        .crc32c = Crc32cValue(segments.data(), segments.size()),
+        .stored_size = encoded_segments.size(),
+        .crc32c = Crc32cValue(encoded_segments.data(), encoded_segments.size()),
     };
     candidate_touched = true;
-    auto upload = object_store_.UploadBuffer(segments_key, segments);
+    auto upload = object_store_.UploadBuffer(segments_key, encoded_segments);
     if (!upload) {
         return fail("Failed to upload snapshot segments: " + upload.error());
     }
-    std::vector<uint8_t>().swap(segments);
+    std::vector<uint8_t>().swap(encoded_segments);
 
     if (has_weight_state) {
         const std::string weights_key =
             ha::BuildBatchOpLogSnapshotWeightMetadataKey(snapshot_root,
                                                          snapshot_id);
-        auto weights =
-            EncodeBatchOpLogSnapshotWeightMetadata(capture.weight_metadata);
+        auto weights = EncodeBatchOpLogSnapshotWeightMetadata(weight_metadata);
         manifest.weight_metadata = ha::BatchOpLogSnapshotObjectDescriptor{
             .key = weights_key,
             .stored_size = weights.size(),
@@ -159,9 +200,9 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
         std::vector<uint8_t>().swap(weights);
     }
 
-    if (capture.object_storage.target) {
-        auto bytes = struct_pack::serialize<std::vector<uint8_t>>(
-            capture.object_storage);
+    if (object_storage.target) {
+        auto bytes =
+            struct_pack::serialize<std::vector<uint8_t>>(object_storage);
         const auto key = ha::BuildBatchOpLogSnapshotObjectStorageKey(
             snapshot_root, snapshot_id);
         manifest.object_storage = ha::BatchOpLogSnapshotObjectDescriptor{
@@ -178,8 +219,8 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
         const std::string vsegments_key =
             ha::BuildBatchOpLogSnapshotVSegmentPartitionsKey(snapshot_root,
                                                              snapshot_id);
-        auto vsegments = EncodeBatchOpLogSnapshotVSegmentPartitions(
-            capture.vsegment_partitions);
+        auto vsegments =
+            EncodeBatchOpLogSnapshotVSegmentPartitions(vsegment_partitions);
         manifest.vsegment_partitions = ha::BatchOpLogSnapshotObjectDescriptor{
             .key = vsegments_key,
             .stored_size = vsegments.size(),
@@ -194,10 +235,12 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
     }
 
     uint64_t chunk_index = 0;
-    while (!capture.done()) {
+    while (!chunk_done()) {
+        if (cancelled && cancelled()) {
+            return fail("Batch OpLog snapshot write cancelled");
+        }
         std::vector<StandbyObjectEntry> objects;
-        if (!standby.CopyNextBatchOpLogSnapshotChunk(chunk_object_count,
-                                                     capture, objects)) {
+        if (!next_chunk(chunk_object_count, objects)) {
             return fail("Batch OpLog snapshot capture was cancelled");
         }
         if (objects.empty()) {
@@ -224,7 +267,7 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
         manifest.object_chunks.push_back(std::move(descriptor));
         ++chunk_index;
     }
-    end_capture();
+    end_capture_once();
 
     auto verify =
         VerifyObject(object_store_, manifest.segments.key,
@@ -283,9 +326,9 @@ tl::expected<std::string, std::string> BatchOpLogSnapshotWriter::Write(
     descriptor.schema_version = manifest.schema_version;
     descriptor.snapshot_format = manifest.snapshot_format;
     descriptor.snapshot_id = snapshot_id;
-    descriptor.last_included_seq = capture.last_included_seq;
-    descriptor.last_included_batch_id = capture.last_included_batch_id;
-    descriptor.producer_view_version = capture.producer_view_version;
+    descriptor.last_included_seq = last_included_seq;
+    descriptor.last_included_batch_id = last_included_batch_id;
+    descriptor.producer_view_version = producer_view_version;
     descriptor.manifest_key = manifest_key;
     descriptor.manifest_size = manifest_json.size();
     descriptor.manifest_crc32c = manifest_crc32c;

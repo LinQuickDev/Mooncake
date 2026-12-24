@@ -154,6 +154,10 @@ void WrappedMasterService::StopBatchOpLogWriter() {
     master_service_.StopBatchOpLogWriter();
 }
 
+void WrappedMasterService::StartStreamSnapshotCompactor() {
+    master_service_.StartStreamSnapshotCompactor();
+}
+
 void WrappedMasterService::StopHttpMetadataCleanup() {
     master_service_.StopHttpMetadataCleanup();
 }

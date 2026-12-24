@@ -82,14 +82,19 @@ DecodeBatchOpLogSnapshotManifest(std::string_view value);
 
 std::string BuildBatchOpLogSnapshotId(uint64_t last_included_batch_id,
                                       int64_t maintenance_lease_id);
-std::string BuildBatchOpLogSnapshotRoot(const std::string& cluster_id);
+// source_id namespaces snapshot paths per OpLog stream. When empty, every
+// path below is byte-identical to the legacy cluster-level snapshot layout.
+std::string BuildBatchOpLogSnapshotRoot(const std::string& cluster_id,
+                                        std::string_view source_id = {});
 
 std::string BuildBatchOpLogSnapshotMaintenanceKey(
-    const std::string& cluster_id);
-std::string BuildBatchOpLogSnapshotLatestKey(const std::string& cluster_id);
-std::string BuildBatchOpLogSnapshotFallbackKey(const std::string& cluster_id);
+    const std::string& cluster_id, std::string_view source_id = {});
+std::string BuildBatchOpLogSnapshotLatestKey(const std::string& cluster_id,
+                                             std::string_view source_id = {});
+std::string BuildBatchOpLogSnapshotFallbackKey(const std::string& cluster_id,
+                                               std::string_view source_id = {});
 std::string BuildBatchOpLogSnapshotCompactionFloorKey(
-    const std::string& cluster_id);
+    const std::string& cluster_id, std::string_view source_id = {});
 
 std::string BuildBatchOpLogSnapshotArtifactPrefix(
     const std::string& snapshot_root, std::string_view snapshot_id);

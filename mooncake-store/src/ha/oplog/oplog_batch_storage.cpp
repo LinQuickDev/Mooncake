@@ -180,7 +180,8 @@ ErrorCode OpLogBatchStorage::ReadCompactionFloor(uint64_t& floor) const {
     if (!IsValidClusterId()) return ErrorCode::INVALID_PARAMS;
     std::string value;
     const auto err = backend_.Get(
-        ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster_id_), value);
+        ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster_id_, source_id_),
+        value);
     if (err != ErrorCode::OK) return err;
     uint64_t parsed = 0;
     const auto result =

@@ -363,4 +363,62 @@ TEST(BatchOpLogSnapshotTypesTest, RejectsUnsafeSnapshotIdInArtifactKeys) {
                     .empty());
 }
 
+TEST(BatchOpLogSnapshotTypesTest, PerSourcePathsKeepLegacyAndIsolateStreams) {
+    // Empty source_id must stay byte-identical to the legacy layout.
+    EXPECT_EQ(BuildBatchOpLogSnapshotRoot("cluster-a", ""),
+              BuildBatchOpLogSnapshotRoot("cluster-a"));
+    EXPECT_EQ(BuildBatchOpLogSnapshotMaintenanceKey("cluster-a", ""),
+              BuildBatchOpLogSnapshotMaintenanceKey("cluster-a"));
+    EXPECT_EQ(BuildBatchOpLogSnapshotLatestKey("cluster-a", ""),
+              BuildBatchOpLogSnapshotLatestKey("cluster-a"));
+    EXPECT_EQ(BuildBatchOpLogSnapshotFallbackKey("cluster-a", ""),
+              BuildBatchOpLogSnapshotFallbackKey("cluster-a"));
+    EXPECT_EQ(BuildBatchOpLogSnapshotCompactionFloorKey("cluster-a", ""),
+              BuildBatchOpLogSnapshotCompactionFloorKey("cluster-a"));
+
+    const std::string source_a = "10.0.0.1:50051";
+    const std::string source_b = "10.0.0.2:50051";
+    EXPECT_EQ(BuildBatchOpLogSnapshotRoot("cluster-a", source_a),
+              "mooncake_master_snapshot/cluster-a/10.0.0.1:50051/snapshots");
+    EXPECT_EQ(BuildBatchOpLogSnapshotLatestKey("cluster-a", source_a),
+              "/oplog/cluster-a/10.0.0.1:50051/snapshot/latest");
+    EXPECT_EQ(BuildBatchOpLogSnapshotMaintenanceKey("cluster-a", source_a),
+              "/oplog/cluster-a/10.0.0.1:50051/snapshot/maintenance");
+    EXPECT_EQ(BuildBatchOpLogSnapshotFallbackKey("cluster-a", source_a),
+              "/oplog/cluster-a/10.0.0.1:50051/snapshot/fallback");
+    EXPECT_EQ(BuildBatchOpLogSnapshotCompactionFloorKey("cluster-a", source_a),
+              "/oplog/cluster-a/10.0.0.1:50051/snapshot/compaction_floor");
+
+    const std::string global_scan_prefix =
+        BuildBatchOpLogSnapshotRoot("cluster-a") + "/batch-oplog/";
+    for (const auto& source :
+         {source_a, source_b, std::string("a/b"), std::string("a%2Fb"),
+          std::string("a b%"), std::string("snapshot")}) {
+        const std::string root =
+            BuildBatchOpLogSnapshotRoot("cluster-a", source);
+        ASSERT_FALSE(root.empty()) << source;
+        EXPECT_FALSE(root.starts_with(global_scan_prefix)) << source;
+        EXPECT_FALSE(
+            BuildBatchOpLogSnapshotLatestKey("cluster-a", source).empty());
+        const std::string artifact = BuildBatchOpLogSnapshotArtifactPrefix(
+            root, BuildBatchOpLogSnapshotId(1, 100));
+        EXPECT_FALSE(artifact.starts_with(global_scan_prefix)) << source;
+    }
+    // Reserved global GC scan name is refused as a stream root segment.
+    EXPECT_TRUE(
+        BuildBatchOpLogSnapshotRoot("cluster-a", "batch-oplog").empty());
+
+    // Distinct sources and escape-prone encodings never collide.
+    EXPECT_NE(BuildBatchOpLogSnapshotRoot("cluster-a", source_a),
+              BuildBatchOpLogSnapshotRoot("cluster-a", source_b));
+    EXPECT_NE(BuildBatchOpLogSnapshotLatestKey("cluster-a", "a/b"),
+              BuildBatchOpLogSnapshotLatestKey("cluster-a", "a%2Fb"));
+    EXPECT_EQ(BuildBatchOpLogSnapshotLatestKey("cluster-a", "a/b"),
+              "/oplog/cluster-a/a%2Fb/snapshot/latest");
+
+    // Traversal components are rejected outright.
+    EXPECT_TRUE(BuildBatchOpLogSnapshotRoot("cluster-a", "..").empty());
+    EXPECT_TRUE(BuildBatchOpLogSnapshotLatestKey("cluster-a", ".").empty());
+}
+
 }  // namespace mooncake::ha::test

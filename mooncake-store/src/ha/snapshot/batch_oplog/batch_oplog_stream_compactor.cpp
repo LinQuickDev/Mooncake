@@ -1,0 +1,361 @@
+#include "ha/snapshot/batch_oplog/batch_oplog_stream_compactor.h"
+
+#include <algorithm>
+#include <chrono>
+#include <exception>
+#include <utility>
+#include <vector>
+
+#include <glog/logging.h>
+
+#include "ha/kv/ha_kv_backend.h"
+#include "ha/oplog/oplog_applier.h"
+#include "ha/oplog/oplog_batch_storage.h"
+#include "ha/snapshot/batch_oplog/batch_oplog_snapshot_gc.h"
+#include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
+#include "ha/snapshot/batch_oplog/snapshot_file_lock.h"
+#include "ha/snapshot/batch_oplog/batch_oplog_snapshot_publisher.h"
+#include "ha/snapshot/batch_oplog/metadata.h"
+#include "ha/snapshot/batch_oplog/writer.h"
+#include "ha/snapshot/object/snapshot_object_store.h"
+#include "ha/snapshot/snapshot_maintenance_lease.h"
+#include "ha/standby_metadata_store.h"
+#include "metadata_store.h"
+
+namespace mooncake {
+namespace {
+
+int64_t CurrentTimeMs() {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::system_clock::now().time_since_epoch())
+        .count();
+}
+
+ErrorCode ReadValidPublishedBatchId(HaKvBackend& backend,
+                                    const std::string& key, uint64_t& batch_id,
+                                    bool& valid) {
+    batch_id = 0;
+    valid = false;
+    std::string value;
+    const ErrorCode err = backend.Get(key, value);
+    if (err == ErrorCode::ETCD_KEY_NOT_EXIST) {
+        return ErrorCode::OK;
+    }
+    if (err != ErrorCode::OK) {
+        return err;
+    }
+    auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(value);
+    if (descriptor) {
+        valid = true;
+        batch_id = descriptor->last_included_batch_id;
+    }
+    return ErrorCode::OK;
+}
+
+}  // namespace
+
+BatchOpLogStreamCompactor::BatchOpLogStreamCompactor(
+    HaKvBackend& backend, SnapshotObjectStore& object_store,
+    std::string cluster_id, std::string source_id,
+    uint64_t snapshot_interval_seconds, size_t chunk_object_count,
+    LeaseFactory lease_factory,
+    const BatchOpLogStreamCompactorGcOptions& gc_options)
+    : backend_(backend),
+      object_store_(object_store),
+      cluster_id_(std::move(cluster_id)),
+      source_id_(std::move(source_id)),
+      snapshot_root_(ha::BuildBatchOpLogSnapshotRoot(cluster_id_, source_id_)),
+      snapshot_interval_seconds_(snapshot_interval_seconds),
+      chunk_object_count_(chunk_object_count),
+      lease_factory_(std::move(lease_factory)),
+      gc_options_(gc_options) {
+    if (!gc_options_.version_guard) {
+        gc_options_.version_guard = std::make_shared<SnapshotVersionGuard>();
+    }
+}
+
+BatchOpLogStreamCompactor::~BatchOpLogStreamCompactor() { Stop(); }
+
+void BatchOpLogStreamCompactor::Start() {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (worker_.joinable() || stop_requested_) {
+        return;
+    }
+    worker_ = std::thread(&BatchOpLogStreamCompactor::SchedulerLoop, this);
+}
+
+void BatchOpLogStreamCompactor::Stop() {
+    std::thread worker;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stop_requested_ = true;
+        worker = std::move(worker_);
+    }
+    cv_.notify_all();
+    if (worker.joinable()) {
+        worker.join();
+    }
+}
+
+bool BatchOpLogStreamCompactor::IsRunning() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return worker_.joinable() && !stop_requested_;
+}
+
+bool BatchOpLogStreamCompactor::StopRequested() const {
+    std::lock_guard<std::mutex> lock(mutex_);
+    return stop_requested_;
+}
+
+ErrorCode BatchOpLogStreamCompactor::RunOnce() {
+    if (StopRequested()) {
+        return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+    }
+    std::string normalized_cluster = cluster_id_;
+    if (source_id_.empty() || snapshot_root_.empty() ||
+        chunk_object_count_ == 0 ||
+        !NormalizeAndValidateClusterId(normalized_cluster) ||
+        normalized_cluster.empty()) {
+        return ErrorCode::INVALID_PARAMS;
+    }
+
+    OpLogBatchStorage storage(cluster_id_, backend_, source_id_);
+    DurablePrefix durable_prefix;
+    ErrorCode err = storage.ReadDurablePrefix(durable_prefix);
+    if (err == ErrorCode::ETCD_KEY_NOT_EXIST) {
+        return ErrorCode::OK;
+    }
+    if (err != ErrorCode::OK) {
+        return err;
+    }
+    if (durable_prefix.batch_id == 0) {
+        return ErrorCode::OK;
+    }
+
+    const std::string latest_key =
+        ha::BuildBatchOpLogSnapshotLatestKey(cluster_id_, source_id_);
+    const std::string fallback_key =
+        ha::BuildBatchOpLogSnapshotFallbackKey(cluster_id_, source_id_);
+    uint64_t latest_batch = 0;
+    uint64_t fallback_batch = 0;
+    bool latest_valid = false;
+    bool fallback_valid = false;
+    err = ReadValidPublishedBatchId(backend_, latest_key, latest_batch,
+                                    latest_valid);
+    if (err != ErrorCode::OK) {
+        return err;
+    }
+    err = ReadValidPublishedBatchId(backend_, fallback_key, fallback_batch,
+                                    fallback_valid);
+    if (err != ErrorCode::OK) {
+        return err;
+    }
+    const uint64_t max_published = std::max(
+        latest_valid ? latest_batch : 0, fallback_valid ? fallback_batch : 0);
+    if (durable_prefix.batch_id <= max_published) {
+        return ErrorCode::OK;
+    }
+
+    auto lease = lease_factory_ ? lease_factory_()
+                                : std::make_unique<SnapshotMaintenanceLease>(
+                                      cluster_id_, source_id_);
+    if (!lease) {
+        return ErrorCode::OK;
+    }
+    const ErrorCode lease_err =
+        lease->IsHeld() ? ErrorCode::OK : lease->Acquire();
+    if (lease_err != ErrorCode::OK) {
+        // A busy maintenance lease means another cycle/holder is active.
+        return lease_err == ErrorCode::ETCD_TRANSACTION_FAIL ? ErrorCode::OK
+                                                             : lease_err;
+    }
+
+    // Re-check after fencing the stream's maintenance lease.
+    err = storage.ReadDurablePrefix(durable_prefix);
+    if (err != ErrorCode::OK) {
+        return err;
+    }
+    err = ReadValidPublishedBatchId(backend_, latest_key, latest_batch,
+                                    latest_valid);
+    if (err != ErrorCode::OK) {
+        return err;
+    }
+    if (durable_prefix.batch_id == 0 ||
+        (latest_valid && durable_prefix.batch_id <= latest_batch)) {
+        return ErrorCode::OK;
+    }
+    // Fixed convergence target for this cycle: batches committed after this
+    // durable prefix stay as suffix for the next snapshot.
+    const DurablePrefix target_prefix = durable_prefix;
+
+    bool published_new = false;
+    const ErrorCode cycle_err = [&]() -> ErrorCode {
+        // Temporary state lives only for this attempt and is released on exit.
+        StandbyMetadataStore temp_metadata;
+        StandbySegmentRegistry temp_registry;
+        OpLogApplier applier(&temp_metadata, cluster_id_);
+        const std::string lock_path =
+        BuildLocalStreamLockPath(object_store_, snapshot_root_);
+    BatchOpLogSnapshotProvider provider(
+        cluster_id_, backend_, object_store_, snapshot_root_, source_id_,
+        gc_options_.version_guard, lock_path);
+        auto restored = provider.RestoreBaseline(
+            temp_metadata, temp_registry, &applier, 0,
+            [this] { return StopRequested(); }, {}, &target_prefix);
+        if (!restored) {
+            return restored.error();
+        }
+
+        const uint64_t snap_batch = restored->last_applied_batch_id;
+        const uint64_t snap_seq = restored->last_applied_seq;
+        if (snap_batch != target_prefix.batch_id ||
+            snap_seq != target_prefix.last_seq) {
+            LOG(WARNING)
+                << "Stream snapshot cursor mismatch with target: source="
+                << source_id_ << ", got (" << snap_batch << ", " << snap_seq
+                << "), target (" << target_prefix.batch_id << ", "
+                << target_prefix.last_seq << ")";
+            return ErrorCode::INCOMPLETE_OPLOG_CATCH_UP;
+        }
+        if (latest_valid && snap_batch <= latest_batch) {
+            return ErrorCode::OK;
+        }
+
+        ViewVersionId producer_view = restored->producer_view_version;
+        ViewVersionId stored_view = 0;
+        const ErrorCode view_err = storage.ReadProducerView(stored_view);
+        if (view_err == ErrorCode::OK) {
+            producer_view = stored_view;
+        } else if (view_err != ErrorCode::ETCD_KEY_NOT_EXIST) {
+            return view_err;
+        }
+
+        if (lease->owner_token().empty()) {
+            return ErrorCode::ETCD_TRANSACTION_FAIL;
+        }
+        const std::string snapshot_id =
+            std::to_string(snap_batch) + "-" + lease->owner_token();
+        const std::string artifact_prefix =
+            ha::BuildBatchOpLogSnapshotArtifactPrefix(snapshot_root_,
+                                                      snapshot_id);
+        if (artifact_prefix.empty()) {
+            return ErrorCode::INVALID_PARAMS;
+        }
+
+        BatchOpLogSnapshotMaterializedData data;
+        data.last_included_seq = snap_seq;
+        data.last_included_batch_id = snap_batch;
+        data.producer_view_version = producer_view;
+        data.segments = temp_registry.GetAllSegments();
+        data.weight_metadata = temp_metadata.SnapshotWeightMetadata();
+        data.object_storage = temp_metadata.SnapshotObjectReplicas();
+        data.vsegment_partitions = std::move(restored->vsegment_partitions);
+
+        auto cursor = temp_metadata.BeginSnapshotTraversal();
+        BatchOpLogSnapshotWriter writer(object_store_);
+        auto descriptor_json = writer.WriteMaterialized(
+            data, snapshot_root_, snapshot_id, chunk_object_count_,
+            CurrentTimeMs(),
+            [&temp_metadata, &cursor](size_t count,
+                                      std::vector<StandbyObjectEntry>& out) {
+                return temp_metadata.CopyNextSnapshotChunk(count, cursor, out);
+            },
+            [&cursor] { return cursor.done(); },
+            [this] { return StopRequested(); });
+        if (!descriptor_json) {
+            if (StopRequested()) {
+                return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+            }
+            LOG(WARNING) << "Stream snapshot write failed, source="
+                         << source_id_ << ": " << descriptor_json.error();
+            return ErrorCode::INTERNAL_ERROR;
+        }
+
+        if (StopRequested()) {
+            auto cleanup =
+                object_store_.DeleteObjectsWithPrefix(artifact_prefix);
+            if (!cleanup) {
+                LOG(WARNING) << "Failed to clean stopped stream snapshot "
+                                "candidate: "
+                             << cleanup.error();
+            }
+            return ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS;
+        }
+
+        BatchOpLogSnapshotPublisher publisher(backend_, cluster_id_,
+                                              source_id_);
+        const ErrorCode publish_err =
+            publisher.Publish(*lease, *descriptor_json);
+        if (publish_err != ErrorCode::OK) {
+            auto cleanup =
+                object_store_.DeleteObjectsWithPrefix(artifact_prefix);
+            if (!cleanup) {
+                LOG(WARNING) << "Failed to clean unpublished stream snapshot "
+                                "candidate: "
+                             << cleanup.error();
+            }
+            return publish_err;
+        }
+        LOG(INFO) << "Published per-stream OpLog snapshot: cluster="
+                  << cluster_id_ << ", source=" << source_id_
+                  << ", snapshot_id=" << snapshot_id;
+        published_new = true;
+        return ErrorCode::OK;
+    }();
+
+    if (!published_new || cycle_err != ErrorCode::OK) {
+        return cycle_err;
+    }
+
+    // Reclaim old per-stream snapshot objects after releasing temporary state
+    // and while still holding the stream maintenance lease. Best-effort only:
+    // a skipped or failed sweep never fails an already-published snapshot.
+    if (gc_options_.enabled && !StopRequested()) {
+        BatchOpLogSnapshotGc gc(backend_, object_store_, cluster_id_,
+                                snapshot_root_, source_id_);
+        PerStreamSnapshotGcOptions gc_opts;
+        gc_opts.max_prefixes_per_round = gc_options_.max_prefixes_per_round;
+        gc_opts.version_guard = gc_options_.version_guard;
+        size_t deleted = 0;
+        const ErrorCode gc_err = gc.RunPerStream(
+            *lease, gc_opts, deleted, [this] { return StopRequested(); });
+        if (gc_err != ErrorCode::OK) {
+            LOG(WARNING) << "Per-stream snapshot GC skipped/failed: source="
+                         << source_id_ << ", deleted=" << deleted
+                         << ", err=" << toString(gc_err);
+        } else if (deleted > 0) {
+            LOG(INFO) << "Reclaimed old per-stream snapshot prefixes: source="
+                      << source_id_ << ", deleted=" << deleted;
+        }
+    }
+    return ErrorCode::OK;
+}
+
+void BatchOpLogStreamCompactor::SchedulerLoop() {
+    for (;;) {
+        {
+            std::unique_lock<std::mutex> lock(mutex_);
+            const auto delay = std::chrono::seconds(
+                snapshot_interval_seconds_ == 0 ? 1
+                                                : snapshot_interval_seconds_);
+            if (cv_.wait_for(lock, delay, [this] { return stop_requested_; })) {
+                return;
+            }
+        }
+        try {
+            const ErrorCode err = RunOnce();
+            if (err != ErrorCode::OK &&
+                err != ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS) {
+                LOG(WARNING) << "Stream snapshot compactor cycle failed, "
+                                "source="
+                             << source_id_ << ", err=" << toString(err);
+            }
+        } catch (const std::exception& e) {
+            LOG(WARNING) << "Stream snapshot compactor threw: " << e.what();
+        } catch (...) {
+            LOG(WARNING) << "Stream snapshot compactor threw unknown error";
+        }
+    }
+}
+
+}  // namespace mooncake
