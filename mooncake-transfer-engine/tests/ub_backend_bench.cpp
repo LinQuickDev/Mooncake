@@ -60,6 +60,9 @@
 #include "transport/transport.h"
 #include "ub_allocator.h"
 
+DEFINE_uint32(
+    visibility_rounds, 0,
+    "Verify writes on the target after notification instead of timing");
 DEFINE_string(mode, "initiator", "target or initiator");
 DEFINE_string(metadata_server, "P2PHANDSHAKE", "Metadata server");
 DEFINE_string(local_server_name, "127.0.0.1:12001", "Local host:port");
@@ -326,6 +329,56 @@ std::unique_ptr<TransferEngine> createEngine() {
     return engine;
 }
 
+// A notification response only means queued. Wait for an explicit reply
+// after validation before reusing the same bytes for the next generation.
+void checkVisibility(TransferEngine& engine, uint8_t* data, size_t pool,
+                     const Initiator* writer) {
+    const auto sizes = parseSizes("sizes", FLAGS_sizes);
+    if (sizes.size() != 1 || sizes.front() > pool)
+        LOG(FATAL) << "visibility needs one --sizes value within the pool";
+    const size_t bytes = sizes.front();
+    const std::string self = FLAGS_metadata_server == "P2PHANDSHAKE"
+                                 ? engine.getLocalIpAndPort()
+                                 : FLAGS_local_server_name;
+    std::vector<uint8_t> expected(writer ? 0 : bytes);
+    for (uint64_t round = 1; round <= FLAGS_visibility_rounds; ++round) {
+        const std::string tag = std::to_string(round) + ":" +
+                                std::to_string(bytes) + ":" +
+                                std::to_string(FLAGS_visibility_rounds);
+        uint8_t* pattern = writer ? data : expected.data();
+        for (size_t i = 0; i < bytes; ++i)
+            pattern[i] = static_cast<uint8_t>(round + i * 31 + (i >> 8));
+        if (writer) {
+            if (!transferBatch(*writer, TransferRequest::WRITE, data, 0, bytes,
+                               1))
+                _exit(1);
+            if (engine.sendNotifyByName(FLAGS_target_server,
+                                        {self, "check:" + tag}))
+                LOG(FATAL) << "cannot notify target at " << tag;
+        }
+        const auto start = Clock::now();
+        std::vector<TransferMetadata::NotifyDesc> messages;
+        while (messages.empty()) {
+            if (engine.getNotifies(messages) ||
+                secondsBetween(start, Clock::now()) > FLAGS_timeout_seconds)
+                LOG(FATAL) << "notification failed or timed out at " << tag;
+        }
+        const auto& msg = messages.front();
+        if (messages.size() != 1 ||
+            msg.notify_msg != (writer ? "ok:" : "check:") + tag)
+            LOG(FATAL) << "unexpected notification at " << tag;
+        if (!writer) {
+            if (memcmp(data, expected.data(), bytes) != 0)
+                LOG(FATAL) << "visibility mismatch at round:size:rounds="
+                           << tag;
+            if (engine.sendNotifyByName(msg.name, {self, "ok:" + tag}))
+                LOG(FATAL) << "cannot acknowledge " << tag;
+        }
+    }
+    fprintf(stderr, "VISIBILITY PASS rounds=%u bytes=%zu\n",
+            FLAGS_visibility_rounds, bytes);
+}
+
 int runTarget() {
     // Block the signals before the engine starts threads that inherit the mask.
     sigset_t signals;
@@ -353,6 +406,8 @@ int runTarget() {
            static_cast<unsigned long long>(FLAGS_pool_mb));
     fflush(stdout);
 
+    if (FLAGS_visibility_rounds)
+        checkVisibility(*engine, static_cast<uint8_t*>(memory), pool, nullptr);
     int signal_number = 0;
     sigwait(&signals, &signal_number);
     engine->unregisterLocalMemory(memory);
@@ -413,6 +468,14 @@ int runInitiator() {
     }
     ctx.source = local;
     ctx.sink = local + ctx.pool;
+
+    if (FLAGS_visibility_rounds) {
+        checkVisibility(*engine, local, ctx.pool, &ctx);
+        engine->unregisterLocalMemory(local);
+        engine.reset();
+        numa_free(local, 2 * ctx.pool);
+        return 0;
+    }
 
     FILE* csv = nullptr;
     if (!FLAGS_csv.empty()) {

@@ -134,6 +134,23 @@ MC_UB_OBMM_COPY_THREADS=1 ./ub_backend_bench --local_server_name=<B_IP>:12002 \
 
 先快速试跑可加 `--seconds=1 --threads=1 --sizes=4096`。正式数据建议每条命令跑 3 遍，用不同的 CSV 文件名，以免覆盖。
 
+### 4.6 跨节点写后可见性（单独运行，不计性能）
+
+先确认两端均为 NC 且创建共享内存时已禁用写接力；记录配置依据。沿用 4.2 的环境变量，停止旧 target。两端通知端口要双向可达。以下 A 是目标机，B 是写入机。替换尖括号参数。
+
+```bash
+# A：启动后 120 秒内启动 B
+./ub_backend_bench --mode=target --local_server_name=<A_IP>:12001 \
+  --pool_mb=16 --sizes=8388608 --visibility_rounds=1000 --timeout_seconds=120
+
+# B：一次提交一个 8 MiB 请求，由拷贝线程池分段写入
+MC_UB_OBMM_COPY_THREADS=4 MC_UB_OBMM_PARALLEL_THRESHOLD=1048576 \
+  ./ub_backend_bench --local_server_name=<B_IP>:12002 --target_server=<A新打印的segment> \
+  --pool_mb=16 --sizes=8388608 --visibility_rounds=1000 --timeout_seconds=120
+```
+
+B 每轮更换数据，WRITE 完成后立即发通知。A 收到通知后直接比较本机导出区的全部字节，不重试；校验后才回执，B 收到后才能覆盖。两端均打印 VISIBILITY PASS 才通过，随后 Ctrl+C 停止 A。超时、内容不符或异常退出均需保留双方日志。重启两端，用 1 个拷贝线程做对照；另用两端同设 --sizes=4096 测小块。测试只能发现部分可见性问题，不验证第三方读取，也不能证明硬件保序。
+
 ## 5. 功能测试
 
 先停掉第 4 节的程序，释放设备。
