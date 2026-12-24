@@ -274,6 +274,9 @@ class EtcdHelper {
                                  const char* end_key,
                                  const size_t end_key_size);
 
+    // Discard historical revisions through the given current store revision.
+    static ErrorCode Compact(EtcdRevisionId revision);
+
     // Reclaim physical space after old revisions have been compacted.
     static ErrorCode Defrag();
 

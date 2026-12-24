@@ -594,6 +594,18 @@ ErrorCode EtcdHelper::DeleteRange(const char* start_key,
     return ErrorCode::OK;
 }
 
+ErrorCode EtcdHelper::Compact(EtcdRevisionId revision) {
+    char* err_msg = nullptr;
+    const int ret = EtcdStoreCompactWrapper(revision, &err_msg);
+    if (ret != 0) {
+        LOG(ERROR) << "Failed to compact etcd at revision " << revision << ": "
+                   << (err_msg == nullptr ? "" : err_msg);
+        free(err_msg);
+        return ErrorCode::ETCD_OPERATION_ERROR;
+    }
+    return ErrorCode::OK;
+}
+
 ErrorCode EtcdHelper::Defrag() {
     char* err_msg = nullptr;
     const int ret = EtcdStoreDefragWrapper(&err_msg);
@@ -877,6 +889,12 @@ ErrorCode EtcdHelper::DeleteRange(const char* start_key,
     (void)start_key_size;
     (void)end_key;
     (void)end_key_size;
+    LOG(FATAL) << "Etcd is not enabled in compilation";
+    return ErrorCode::ETCD_OPERATION_ERROR;
+}
+
+ErrorCode EtcdHelper::Compact(EtcdRevisionId revision) {
+    (void)revision;
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;
 }

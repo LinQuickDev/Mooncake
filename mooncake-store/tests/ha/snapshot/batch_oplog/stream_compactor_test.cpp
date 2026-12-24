@@ -1102,6 +1102,15 @@ TEST_F(StreamCompactorTest, RealEtcdContinuousWritesStayBoundedAndRecover) {
     EXPECT_EQ(kBatches, restored->last_applied_batch_id);
     EXPECT_EQ(kBatches, restored->last_applied_seq);
     EXPECT_EQ(0u, metadata.GetKeyCount());
+    std::string range_json;
+    EtcdRevisionId current_revision = 0;
+    const std::string range_end = root + "\xff";
+    ASSERT_EQ(ErrorCode::OK,
+              EtcdHelper::GetRangeAsJson(root.c_str(), root.size(),
+                                         range_end.c_str(), range_end.size(), 1,
+                                         range_json, current_revision));
+    ASSERT_GT(current_revision, 0);
+    ASSERT_EQ(ErrorCode::OK, EtcdHelper::Compact(current_revision));
     ASSERT_EQ(ErrorCode::OK, EtcdHelper::Defrag());
     ASSERT_EQ(ErrorCode::OK, backend.DeleteRange(root, root + "\xff"));
 }

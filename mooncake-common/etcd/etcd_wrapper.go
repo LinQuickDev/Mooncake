@@ -462,6 +462,22 @@ func EtcdStoreDefragWrapper(errMsg **C.char) int {
 	return 0
 }
 
+//export EtcdStoreCompactWrapper
+func EtcdStoreCompactWrapper(revision C.longlong, errMsg **C.char) int {
+	cli := getStoreClient()
+	if cli == nil {
+		*errMsg = C.CString("etcd store client not initialized")
+		return -1
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	if _, err := cli.Compact(ctx, int64(revision)); err != nil {
+		*errMsg = C.CString(err.Error())
+		return -1
+	}
+	return 0
+}
+
 // Configure before connecting: live clients retain their original gRPC options.
 func configureStoreMaxSendMessageBytes(maxBytes int32) error {
 	if maxBytes <= 0 {
