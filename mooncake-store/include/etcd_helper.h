@@ -126,10 +126,10 @@ class EtcdHelper {
      * @return: OK on success; ETCD_TRANSACTION_FAIL when compare predicates
      * fail.
      */
-    static ErrorCode TxnCompareAndPut(const std::vector<TxnCompare>& compares,
-                                      const std::vector<TxnPut>& puts,
-                                      const std::vector<std::string>&
-                                          delete_keys = {});
+    static ErrorCode TxnCompareAndPut(
+        const std::vector<TxnCompare>& compares,
+        const std::vector<TxnPut>& puts,
+        const std::vector<std::string>& delete_keys = {});
 
     /*
      * @brief Grant a lease from the etcd.
@@ -273,6 +273,9 @@ class EtcdHelper {
                                  const size_t start_key_size,
                                  const char* end_key,
                                  const size_t end_key_size);
+
+    // Reclaim physical space after old revisions have been compacted.
+    static ErrorCode Defrag();
 
     /*
      * @brief Watch all keys with a given prefix from a specific etcd revision.

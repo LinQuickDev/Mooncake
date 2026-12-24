@@ -1102,6 +1102,7 @@ TEST_F(StreamCompactorTest, RealEtcdContinuousWritesStayBoundedAndRecover) {
     EXPECT_EQ(kBatches, restored->last_applied_batch_id);
     EXPECT_EQ(kBatches, restored->last_applied_seq);
     EXPECT_EQ(0u, metadata.GetKeyCount());
+    ASSERT_EQ(ErrorCode::OK, EtcdHelper::Defrag());
     ASSERT_EQ(ErrorCode::OK, backend.DeleteRange(root, root + "\xff"));
 }
 #endif

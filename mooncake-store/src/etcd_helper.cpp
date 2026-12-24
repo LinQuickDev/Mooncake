@@ -264,8 +264,9 @@ ErrorCode EtcdHelper::BatchPutWithLease(const std::vector<std::string>& keys,
 
     char* err_msg = nullptr;
     int ret = EtcdStoreBatchPutWithLeaseWrapper(
-        c_keys.data(), c_key_sizes.data(), c_values.data(), c_value_sizes.data(),
-        static_cast<int>(keys.size()), lease_id, &err_msg);
+        c_keys.data(), c_key_sizes.data(), c_values.data(),
+        c_value_sizes.data(), static_cast<int>(keys.size()), lease_id,
+        &err_msg);
     if (ret != 0) {
         LOG(ERROR) << "BatchPutWithLease failed (count=" << keys.size()
                    << ", lease=" << lease_id
@@ -278,10 +279,9 @@ ErrorCode EtcdHelper::BatchPutWithLease(const std::vector<std::string>& keys,
     return ErrorCode::OK;
 }
 
-ErrorCode EtcdHelper::TxnCompareAndPut(const std::vector<TxnCompare>& compares,
-                                       const std::vector<TxnPut>& puts,
-                                       const std::vector<std::string>&
-                                           delete_keys) {
+ErrorCode EtcdHelper::TxnCompareAndPut(
+    const std::vector<TxnCompare>& compares, const std::vector<TxnPut>& puts,
+    const std::vector<std::string>& delete_keys) {
     std::vector<char*> compare_keys;
     std::vector<int> compare_key_sizes;
     std::vector<int> compare_kinds;
@@ -594,6 +594,18 @@ ErrorCode EtcdHelper::DeleteRange(const char* start_key,
     return ErrorCode::OK;
 }
 
+ErrorCode EtcdHelper::Defrag() {
+    char* err_msg = nullptr;
+    const int ret = EtcdStoreDefragWrapper(&err_msg);
+    if (ret != 0) {
+        LOG(ERROR) << "Failed to defragment etcd: "
+                   << (err_msg == nullptr ? "" : err_msg);
+        free(err_msg);
+        return ErrorCode::ETCD_OPERATION_ERROR;
+    }
+    return ErrorCode::OK;
+}
+
 ErrorCode EtcdHelper::WatchWithPrefixFromRevision(
     const char* prefix, const size_t prefix_size, EtcdRevisionId start_revision,
     void* callback_context,
@@ -811,10 +823,9 @@ ErrorCode EtcdHelper::Create(const char* key, const size_t key_size,
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
 
-ErrorCode EtcdHelper::TxnCompareAndPut(const std::vector<TxnCompare>& compares,
-                                       const std::vector<TxnPut>& puts,
-                                       const std::vector<std::string>&
-                                           delete_keys) {
+ErrorCode EtcdHelper::TxnCompareAndPut(
+    const std::vector<TxnCompare>& compares, const std::vector<TxnPut>& puts,
+    const std::vector<std::string>& delete_keys) {
     (void)compares;
     (void)puts;
     (void)delete_keys;
@@ -866,6 +877,11 @@ ErrorCode EtcdHelper::DeleteRange(const char* start_key,
     (void)start_key_size;
     (void)end_key;
     (void)end_key_size;
+    LOG(FATAL) << "Etcd is not enabled in compilation";
+    return ErrorCode::ETCD_OPERATION_ERROR;
+}
+
+ErrorCode EtcdHelper::Defrag() {
     LOG(FATAL) << "Etcd is not enabled in compilation";
     return ErrorCode::ETCD_OPERATION_ERROR;
 }
