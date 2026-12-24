@@ -195,10 +195,10 @@ ErrorCode BatchOpLogStreamCompactor::RunOnce() {
         StandbySegmentRegistry temp_registry;
         OpLogApplier applier(&temp_metadata, cluster_id_);
         const std::string lock_path =
-        BuildLocalStreamLockPath(object_store_, snapshot_root_);
-    BatchOpLogSnapshotProvider provider(
-        cluster_id_, backend_, object_store_, snapshot_root_, source_id_,
-        gc_options_.version_guard, lock_path);
+            BuildLocalStreamLockPath(object_store_, snapshot_root_);
+        BatchOpLogSnapshotProvider provider(
+            cluster_id_, backend_, object_store_, snapshot_root_, source_id_,
+            gc_options_.version_guard, lock_path);
         auto restored = provider.RestoreBaseline(
             temp_metadata, temp_registry, &applier, 0,
             [this] { return StopRequested(); }, {}, &target_prefix);
@@ -284,8 +284,15 @@ ErrorCode BatchOpLogStreamCompactor::RunOnce() {
 
         BatchOpLogSnapshotPublisher publisher(backend_, cluster_id_,
                                               source_id_);
-        const ErrorCode publish_err =
-            publisher.Publish(*lease, *descriptor_json);
+        const auto publication =
+            publisher.PublishWithResult(*lease, *descriptor_json);
+        const auto publish_err = publication.ToLegacyError();
+        if (publication.status == KvWriteStatus::kOutcomeUnknown) {
+            LOG(WARNING)
+                << "Stream snapshot publication outcome unknown; retaining "
+                << snapshot_id;
+            return publish_err;
+        }
         if (publish_err != ErrorCode::OK) {
             auto cleanup =
                 object_store_.DeleteObjectsWithPrefix(artifact_prefix);

@@ -181,7 +181,15 @@ class InMemoryHaKvBackend final : public HaKvBackend {
         for (const auto& put : txn.puts) {
             PutLocked(put.key, put.value);
         }
+        if (lose_next_txn_response_after_commit_) {
+            lose_next_txn_response_after_commit_ = false;
+            return ErrorCode::ETCD_OPERATION_ERROR;
+        }
         return ErrorCode::OK;
+    }
+
+    void LoseNextTxnResponseAfterCommit() {
+        lose_next_txn_response_after_commit_ = true;
     }
 
     void SetGetError(const std::string& key, ErrorCode error) {
@@ -269,6 +277,7 @@ class InMemoryHaKvBackend final : public HaKvBackend {
     std::atomic<int64_t>* get_batch_clock_ms_{nullptr};
     std::atomic<int64_t> get_batch_advance_ms_{0};
     std::atomic<int> range_fail_remaining_{0};
+    bool lose_next_txn_response_after_commit_{false};
     EtcdRevisionId next_create_revision_{1};
     size_t delete_range_calls_{0};
 };
@@ -900,6 +909,24 @@ class StreamCompactorTest : public ::testing::Test {
 };
 
 }  // namespace
+
+TEST_F(StreamCompactorTest, UnknownCommitOutcomeRetainsPublishedSnapshot) {
+    AppendBatch(kSourceA, {MakeRemoveEntry("key")});
+    auto compactor = MakeCompactor(kSourceA);
+    backend_.LoseNextTxnResponseAfterCommit();
+
+    EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR, compactor->RunOnce());
+    std::string latest;
+    ASSERT_EQ(ErrorCode::OK, backend_.Get(ha::BuildBatchOpLogSnapshotLatestKey(
+                                              kCluster, kSourceA),
+                                          latest));
+    const auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(latest);
+    ASSERT_TRUE(descriptor.has_value());
+    std::string manifest;
+    ASSERT_TRUE(
+        fault_store_->DownloadString(descriptor->manifest_key, manifest));
+    EXPECT_FALSE(manifest.empty());
+}
 
 TEST_F(StreamCompactorTest, EquivalenceAtMultiplePositionsAndStages) {
     // Stage 1: 4 batches ending at batch 4.

@@ -1,14 +1,15 @@
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
-#include <optional>
 
 #include "types.h"
 
 namespace mooncake {
 
 class HaKvBackend;
+struct KvWriteResult;
 class SnapshotMaintenanceLease;
 
 class BatchOpLogSnapshotPublisher {
@@ -20,12 +21,12 @@ class BatchOpLogSnapshotPublisher {
                       std::string_view descriptor_json,
                       std::optional<std::string>* expected_fallback = nullptr);
 
-   private:
-    ErrorCode PublishImpl(std::string_view owner_token,
-                          std::string_view descriptor_json,
-                          const SnapshotMaintenanceLease& lease,
-                          std::optional<std::string>* expected_fallback);
+    // Callers must retain the candidate when the outcome is unknown.
+    KvWriteResult PublishWithResult(
+        const SnapshotMaintenanceLease& lease, std::string_view descriptor_json,
+        std::optional<std::string>* expected_fallback = nullptr);
 
+   private:
     HaKvBackend& backend_;
     std::string cluster_id_;
     std::string source_id_;

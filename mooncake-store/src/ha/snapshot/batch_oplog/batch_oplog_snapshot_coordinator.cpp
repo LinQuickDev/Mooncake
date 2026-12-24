@@ -490,15 +490,19 @@ ErrorCode BatchOpLogSnapshotCoordinator::RunAttempt() {
 
     BatchOpLogSnapshotPublisher publisher(backend_, cluster_id_);
     std::optional<std::string> expected_fallback;
-    ErrorCode publish_error;
+    KvWriteResult publication;
     {
         HAMetricManager::SnapshotOperationTimer timer(
             HAMetricManager::SnapshotOperation::Publish);
-        publish_error =
-            publisher.Publish(*lease, *descriptor, &expected_fallback);
-        timer.error = static_cast<int64_t>(publish_error);
+        publication = publisher.PublishWithResult(*lease, *descriptor,
+                                                  &expected_fallback);
+        timer.error = static_cast<int64_t>(publication.ToLegacyError());
     }
-    if (publish_error != ErrorCode::OK) {
+    const auto publish_error = publication.ToLegacyError();
+    if (publication.status == KvWriteStatus::kOutcomeUnknown) {
+        LOG(WARNING) << "Snapshot publication outcome unknown; retaining "
+                     << snapshot_id;
+    } else if (publish_error != ErrorCode::OK) {
         auto cleanup = object_store_.DeleteObjectsWithPrefix(artifact_prefix);
         if (!cleanup) {
             LOG(WARNING) << "Failed to clean unpublished snapshot candidate: "

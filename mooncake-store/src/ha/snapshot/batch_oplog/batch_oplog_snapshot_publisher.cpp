@@ -36,30 +36,33 @@ BatchOpLogSnapshotPublisher::BatchOpLogSnapshotPublisher(HaKvBackend& backend,
 ErrorCode BatchOpLogSnapshotPublisher::Publish(
     const SnapshotMaintenanceLease& lease, std::string_view descriptor_json,
     std::optional<std::string>* expected_fallback) {
-    if (!lease.IsHeld()) {
-        return ErrorCode::ETCD_TRANSACTION_FAIL;
-    }
-    return PublishImpl(lease.owner_token(), descriptor_json, lease,
-                       expected_fallback);
+    return PublishWithResult(lease, descriptor_json, expected_fallback)
+        .ToLegacyError();
 }
 
-ErrorCode BatchOpLogSnapshotPublisher::PublishImpl(
-    std::string_view owner_token, std::string_view descriptor_json,
-    const SnapshotMaintenanceLease& lease,
+KvWriteResult BatchOpLogSnapshotPublisher::PublishWithResult(
+    const SnapshotMaintenanceLease& lease, std::string_view descriptor_json,
     std::optional<std::string>* expected_fallback) {
-    if (owner_token.empty() || !lease.IsHeld() || !backend_.SupportsTxn() ||
-        cluster_id_.empty()) {
-        return ErrorCode::INVALID_PARAMS;
+    const auto not_sent = [](ErrorCode error) {
+        return KvWriteResult{.status = KvWriteStatus::kFailedBeforeCommit,
+                             .error = error};
+    };
+    if (!lease.IsHeld()) {
+        return not_sent(ErrorCode::ETCD_TRANSACTION_FAIL);
+    }
+    const auto& owner_token = lease.owner_token();
+    if (owner_token.empty() || !backend_.SupportsTxn() || cluster_id_.empty()) {
+        return not_sent(ErrorCode::INVALID_PARAMS);
     }
 
     auto candidate = ha::DecodeBatchOpLogSnapshotDescriptor(descriptor_json);
     if (!candidate) {
-        return ErrorCode::INVALID_PARAMS;
+        return not_sent(ErrorCode::INVALID_PARAMS);
     }
     if (candidate->snapshot_id !=
         std::to_string(candidate->last_included_batch_id) + "-" +
             std::string(owner_token)) {
-        return ErrorCode::INVALID_PARAMS;
+        return not_sent(ErrorCode::INVALID_PARAMS);
     }
 
     const std::string latest_key =
@@ -70,7 +73,7 @@ ErrorCode BatchOpLogSnapshotPublisher::PublishImpl(
         ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster_id_, source_id_);
     if (latest_key.empty() || fallback_key.empty() || maintenance_key.empty() ||
         lease.lock_key() != maintenance_key) {
-        return ErrorCode::INVALID_PARAMS;
+        return not_sent(ErrorCode::INVALID_PARAMS);
     }
 
     std::string latest;
@@ -79,11 +82,11 @@ ErrorCode BatchOpLogSnapshotPublisher::PublishImpl(
     bool fallback_exists = false;
     ErrorCode err = ReadPointer(backend_, latest_key, latest, latest_exists);
     if (err != ErrorCode::OK) {
-        return err;
+        return not_sent(err);
     }
     err = ReadPointer(backend_, fallback_key, fallback, fallback_exists);
     if (err != ErrorCode::OK) {
-        return err;
+        return not_sent(err);
     }
     bool fallback_valid = false;
     uint64_t fallback_batch_id = 0;
@@ -91,7 +94,7 @@ ErrorCode BatchOpLogSnapshotPublisher::PublishImpl(
         auto decoded_fallback =
             ha::DecodeBatchOpLogSnapshotDescriptor(fallback);
         if (!decoded_fallback) {
-            return ErrorCode::INTERNAL_ERROR;
+            return not_sent(ErrorCode::INTERNAL_ERROR);
         }
         fallback_valid = true;
         fallback_batch_id = decoded_fallback->last_included_batch_id;
@@ -107,18 +110,18 @@ ErrorCode BatchOpLogSnapshotPublisher::PublishImpl(
         }
     }
     if (latest_valid && candidate->last_included_batch_id <= latest_batch_id) {
-        return ErrorCode::ETCD_TRANSACTION_FAIL;
+        return not_sent(ErrorCode::ETCD_TRANSACTION_FAIL);
     }
     if (!latest_valid && fallback_valid &&
         candidate->last_included_batch_id <= fallback_batch_id) {
-        return ErrorCode::ETCD_TRANSACTION_FAIL;
+        return not_sent(ErrorCode::ETCD_TRANSACTION_FAIL);
     }
 
     // Re-check immediately before the fenced transaction. A keepalive can
     // stop while object metadata is being read; the compare remains the final
     // etcd-side fence.
     if (!lease.IsHeld()) {
-        return ErrorCode::ETCD_TRANSACTION_FAIL;
+        return not_sent(ErrorCode::ETCD_TRANSACTION_FAIL);
     }
     KvTxn txn;
     txn.compares.push_back({.key = maintenance_key,
@@ -143,15 +146,15 @@ ErrorCode BatchOpLogSnapshotPublisher::PublishImpl(
     }
     txn.puts.push_back(
         {.key = latest_key, .value = std::string(descriptor_json)});
-    err = backend_.Txn(txn);
-    if (err == ErrorCode::OK && expected_fallback) {
+    const auto result = backend_.TxnWithResult(txn);
+    if (result.status == KvWriteStatus::kCommitted && expected_fallback) {
         *expected_fallback =
             latest_valid
                 ? std::optional<std::string>(latest)
                 : (fallback_exists ? std::optional<std::string>(fallback)
                                    : std::nullopt);
     }
-    return err;
+    return result;
 }
 
 }  // namespace mooncake

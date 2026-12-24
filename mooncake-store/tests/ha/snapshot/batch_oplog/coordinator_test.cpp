@@ -141,6 +141,10 @@ class RecordingBackend final : public HaKvBackend {
 
     ErrorCode Txn(const KvTxn& txn) override {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (fail_next_txn_before_commit) {
+            fail_next_txn_before_commit = false;
+            return ErrorCode::ETCD_TRANSACTION_FAIL;
+        }
         for (const auto& compare : txn.compares) {
             auto it = values_.find(compare.key);
             if (compare.kind == KvCompareKind::kKeyNotExists) {
@@ -161,6 +165,10 @@ class RecordingBackend final : public HaKvBackend {
             values_[put.key] = put.value;
             create_revisions_.try_emplace(put.key, next_revision_++);
         }
+        if (lose_next_txn_response) {
+            lose_next_txn_response = false;
+            return ErrorCode::ETCD_OPERATION_ERROR;
+        }
         return ErrorCode::OK;
     }
 
@@ -170,6 +178,8 @@ class RecordingBackend final : public HaKvBackend {
     }
 
     std::atomic<bool> pause_replay{false};
+    bool lose_next_txn_response{false};
+    bool fail_next_txn_before_commit{false};
 
    private:
     mutable std::mutex mutex_;
@@ -237,6 +247,9 @@ class RecordingObjectStore final : public SnapshotObjectStore {
                                         .crc32c = std::nullopt};
     }
     std::string GetConnectionInfo() const override { return "recording"; }
+    bool Contains(const std::string& key) const {
+        return objects_.contains(key);
+    }
     int gc_failure{0};
     std::function<void()> on_upload;
 
@@ -388,6 +401,86 @@ TEST(BatchOpLogSnapshotCoordinatorTest,
               metrics.get_snapshot_operation(Operation::Publish).total);
     EXPECT_EQ(before.errors + 1,
               metrics.get_snapshot_operation(Operation::Publish).errors);
+    standby.Stop();
+}
+
+TEST(BatchOpLogSnapshotCoordinatorTest,
+     CommitOutcomeControlsSnapshotCandidateCleanup) {
+    auto backend = std::make_shared<RecordingBackend>();
+    ASSERT_EQ(ErrorCode::OK, backend->Put(BuildBatchRecordKey("cluster", 1),
+                                          EncodeOpLogBatchRecord(MakeBatch())));
+    ASSERT_EQ(
+        ErrorCode::OK,
+        backend->Put(BuildDurablePrefixKey("cluster"),
+                     EncodeDurablePrefix({.batch_id = 1, .last_seq = 1})));
+    ASSERT_EQ(ErrorCode::OK,
+              backend->Put(BuildProducerViewKey("cluster"), "7"));
+    ASSERT_EQ(ErrorCode::OK,
+              backend->Put(ha::BuildBatchOpLogSnapshotMaintenanceKey("cluster"),
+                           "101"));
+
+    HotStandbyConfig standby_config;
+    standby_config.enable_verification = false;
+    standby_config.oplog_poll_interval_ms = 1;
+    HotStandbyService standby(standby_config);
+    standby.SetCatchUpBatchKvBackendForTesting(backend);
+    ASSERT_EQ(ErrorCode::OK, standby.Start("", "", "cluster"));
+    const auto deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < deadline) {
+        const auto prefix = standby.GetLastAppliedBatchOpLogSnapshotPrefix();
+        if (prefix && prefix->batch_id == 1) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
+    RecordingObjectStore object_store;
+    BatchOpLogSnapshotCoordinatorConfig config;
+    config.snapshot_root = "snapshots";
+    config.snapshot_interval_seconds = 0;
+    BatchOpLogSnapshotCoordinator coordinator(
+        standby, *backend, object_store, "cluster", std::move(config), [] {
+            return SnapshotMaintenanceLease::MakeForTesting("cluster", "101",
+                                                            4);
+        });
+    backend->lose_next_txn_response = true;
+
+    EXPECT_EQ(ErrorCode::ETCD_OPERATION_ERROR, coordinator.RunOnce());
+    std::string latest;
+    ASSERT_EQ(
+        ErrorCode::OK,
+        backend->Get(ha::BuildBatchOpLogSnapshotLatestKey("cluster"), latest));
+    const auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(latest);
+    ASSERT_TRUE(descriptor.has_value());
+    EXPECT_TRUE(object_store.Contains(descriptor->manifest_key));
+    EXPECT_EQ(0u, backend->delete_count);
+
+    auto second = MakeBatch();
+    second.batch_id = second.first_seq = second.last_seq = 2;
+    second.entries[0].sequence_id = 2;
+    ASSERT_EQ(ErrorCode::OK, backend->Put(BuildBatchRecordKey("cluster", 2),
+                                          EncodeOpLogBatchRecord(second)));
+    ASSERT_EQ(
+        ErrorCode::OK,
+        backend->Put(BuildDurablePrefixKey("cluster"),
+                     EncodeDurablePrefix({.batch_id = 2, .last_seq = 2})));
+    const auto second_deadline =
+        std::chrono::steady_clock::now() + std::chrono::seconds(2);
+    while (std::chrono::steady_clock::now() < second_deadline) {
+        const auto prefix = standby.GetLastAppliedBatchOpLogSnapshotPrefix();
+        if (prefix && prefix->batch_id == 2) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    backend->fail_next_txn_before_commit = true;
+
+    EXPECT_EQ(ErrorCode::ETCD_TRANSACTION_FAIL, coordinator.RunOnce());
+    std::string latest_after_rejection;
+    ASSERT_EQ(ErrorCode::OK,
+              backend->Get(ha::BuildBatchOpLogSnapshotLatestKey("cluster"),
+                           latest_after_rejection));
+    EXPECT_EQ(latest, latest_after_rejection);
+    const auto rejected_prefix = ha::BuildBatchOpLogSnapshotArtifactPrefix(
+        "snapshots", ha::BuildBatchOpLogSnapshotId(2, 101));
+    EXPECT_FALSE(object_store.Contains(rejected_prefix + "manifest.json"));
     standby.Stop();
 }
 
