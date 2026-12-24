@@ -45,6 +45,12 @@
 #include "storage/distributed/object_replica_state.h"
 #include "vsegment/vsegment_ha.h"
 #include "weight_management.h"
+#ifdef STORE_USE_ETCD
+#include <unistd.h>
+
+#include "etcd_helper.h"
+#include "ha/kv/etcd_ha_kv_backend.h"
+#endif
 
 namespace mooncake::test {
 namespace {
@@ -1018,6 +1024,80 @@ TEST_F(StreamCompactorTest, SingleHostPruningStartsWithTwoSnapshots) {
                            floor));
     EXPECT_EQ("1", floor);
 }
+
+#ifdef STORE_USE_ETCD
+TEST_F(StreamCompactorTest, RealEtcdContinuousWritesStayBoundedAndRecover) {
+    constexpr char endpoints[] = "127.0.0.1:2379";
+    if (EtcdHelper::ConnectToEtcdStoreClient(endpoints) != ErrorCode::OK) {
+        GTEST_SKIP() << "etcd is not available";
+    }
+    const std::string cluster =
+        "stream-compactor-soak-" + std::to_string(getpid());
+    const std::string source = "127.0.0.1:50051";
+    const std::string root = "/oplog/" + cluster + "/";
+    EtcdHaKvBackend backend;
+    std::string ignored;
+    const auto probe = backend.Get(root + "probe", ignored);
+    if (probe != ErrorCode::OK && probe != ErrorCode::ETCD_KEY_NOT_EXIST) {
+        GTEST_SKIP() << "etcd is not reachable";
+    }
+    ASSERT_EQ(ErrorCode::OK, backend.DeleteRange(root, root + "\xff"));
+
+    BatchOpLogStreamCompactorPruningOptions pruning;
+    pruning.enabled = true;
+    pruning.max_batches_per_round = 10;
+    pruning.round_interval = std::chrono::milliseconds(0);
+    BatchOpLogStreamCompactor compactor(backend, *fault_store_, cluster, source,
+                                        /*snapshot_interval_seconds=*/60,
+                                        /*chunk_object_count=*/2, {}, {}, {},
+                                        {}, pruning);
+    constexpr uint64_t kBatches = 60;
+    for (uint64_t id = 1; id <= kBatches; ++id) {
+        auto entry = MakeRemoveEntry("key");
+        entry.sequence_id = id;
+        entry.checksum = ComputeOpLogChecksum(entry.payload);
+        OpLogBatchRecord batch;
+        batch.batch_id = batch.first_seq = batch.last_seq = id;
+        batch.entries.push_back(std::move(entry));
+        ASSERT_EQ(ErrorCode::OK,
+                  backend.Put(BuildBatchRecordKey(cluster, id, source),
+                              EncodeOpLogBatchRecord(batch)));
+        ASSERT_EQ(
+            ErrorCode::OK,
+            backend.Put(BuildDurablePrefixKey(cluster, source),
+                        EncodeDurablePrefix({.batch_id = id, .last_seq = id})));
+        ASSERT_EQ(ErrorCode::OK, compactor.RunOnce()) << id;
+    }
+
+    for (uint64_t id = 1; id < kBatches; ++id) {
+        EXPECT_EQ(
+            ErrorCode::ETCD_KEY_NOT_EXIST,
+            backend.Get(BuildBatchRecordKey(cluster, id, source), ignored))
+            << id;
+    }
+    EXPECT_EQ(
+        ErrorCode::OK,
+        backend.Get(BuildBatchRecordKey(cluster, kBatches, source), ignored));
+    ASSERT_EQ(ErrorCode::OK,
+              backend.Get(ha::BuildBatchOpLogSnapshotCompactionFloorKey(cluster,
+                                                                        source),
+                          ignored));
+    EXPECT_EQ(std::to_string(kBatches - 1), ignored);
+
+    BatchOpLogSnapshotProvider provider(
+        cluster, backend, *fault_store_,
+        ha::BuildBatchOpLogSnapshotRoot(cluster, source), source);
+    StandbyMetadataStore metadata;
+    StandbySegmentRegistry registry;
+    auto restored = provider.RestoreBaseline(metadata, registry);
+    ASSERT_TRUE(restored) << toString(restored.error());
+    EXPECT_TRUE(restored->from_snapshot);
+    EXPECT_EQ(kBatches, restored->last_applied_batch_id);
+    EXPECT_EQ(kBatches, restored->last_applied_seq);
+    EXPECT_EQ(0u, metadata.GetKeyCount());
+    ASSERT_EQ(ErrorCode::OK, backend.DeleteRange(root, root + "\xff"));
+}
+#endif
 
 TEST_F(StreamCompactorTest, MemoryBudgetSkipsPublicationAndAllowsRetry) {
     AppendBatch(kSourceA, {MakeRemoveEntry("key")});
