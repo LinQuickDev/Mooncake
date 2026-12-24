@@ -5300,8 +5300,22 @@ tl::expected<bool, ErrorCode> MasterService::RetainStreamSnapshots(
 bool MasterService::ReplicateStreamSnapshotPair(const std::string& token,
                                                 const std::string& latest,
                                                 const std::string& fallback) {
-    if (!inter_master_rpc_) return false;
-    auto members = inter_master_rpc_->GetMembers();
+#ifndef STORE_USE_ETCD
+    (void)token;
+    (void)latest;
+    (void)fallback;
+    return false;
+#else
+    // The serving RPC client can be started or torn down while the compactor
+    // is running. Resolve the current registrations for this retention round.
+    std::vector<cvm::MasterRegistration> members;
+    ViewVersionId revision = 0;
+    if (cvm::EtcdViewStore::LoadAllMasters(cluster_id_, members, revision) !=
+        ErrorCode::OK) {
+        return false;
+    }
+    cvm::InterMasterRpcClient rpc;
+    rpc.UpdateMembers(members);
     const auto self =
         std::find_if(members.begin(), members.end(),
                      [&](const auto& m) { return m.master_id == master_id_; });
@@ -5315,12 +5329,12 @@ bool MasterService::ReplicateStreamSnapshotPair(const std::string& token,
     size_t replicated = 0;
     for (const auto& member : members) {
         const auto host = SnapshotPeerHost(member);
-        if (member.master_id == master_id_ || host.empty() ||
-            host == self_host) {
+        if (member.master_id.empty() || host.empty()) return false;
+        if (member.master_id == master_id_ || host == self_host) {
             continue;
         }
         ++eligible;
-        const auto retained = inter_master_rpc_->RetainStreamSnapshots(
+        const auto retained = rpc.RetainStreamSnapshots(
             member.master_id, cluster_id_, master_id_, token, latest, fallback);
         if (retained && *retained) {
             ++replicated;
@@ -5335,6 +5349,7 @@ bool MasterService::ReplicateStreamSnapshotPair(const std::string& token,
         }
     }
     return eligible != 0 && replicated == eligible;
+#endif
 }
 
 TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {

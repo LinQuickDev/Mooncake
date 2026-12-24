@@ -421,7 +421,10 @@ ErrorCode BatchOpLogStreamCompactor::RunOnce() {
     // Reclaim old per-stream snapshot objects after releasing temporary state
     // and while still holding the stream maintenance lease. Best-effort only:
     // a skipped or failed sweep never fails an already-published snapshot.
-    if (gc_options_.enabled && !StopRequested()) {
+    // Explicit pruning must also bound the source's local snapshot history.
+    if ((gc_options_.enabled ||
+         (pruning_options_.enabled && object_store_.LocalBasePath())) &&
+        !StopRequested()) {
         BatchOpLogSnapshotGc gc(backend_, object_store_, cluster_id_,
                                 snapshot_root_, source_id_);
         PerStreamSnapshotGcOptions gc_opts;

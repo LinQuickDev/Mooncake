@@ -489,7 +489,8 @@ DEFINE_bool(enable_oplog_snapshot, false,
             "Enable standby batch OpLog snapshot production");
 DEFINE_bool(
     enable_oplog_pruning, false,
-    "Enable per-master OpLog deletion after verified snapshot retention");
+    "Enable per-master OpLog deletion and local snapshot GC after verified "
+    "snapshot retention");
 DEFINE_string(oplog_deployment_mode, "multi",
               "OpLog snapshot deployment mode: multi (default) or single");
 DEFINE_uint64(weight_import_idle_timeout_ms, 5 * 60 * 1000,

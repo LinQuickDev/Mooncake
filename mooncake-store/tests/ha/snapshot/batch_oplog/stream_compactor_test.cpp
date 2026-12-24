@@ -1009,7 +1009,7 @@ TEST_F(StreamCompactorTest, SingleHostPruningStartsWithTwoSnapshots) {
     pruning.max_batches_per_round = 1;
     pruning.round_interval = std::chrono::milliseconds(0);
     BatchOpLogStreamCompactor compactor(
-        backend_, *fault_store_, kCluster, kSourceA,
+        backend_, *store_, kCluster, kSourceA,
         /*snapshot_interval_seconds=*/60, /*chunk_object_count=*/2,
         LeaseFactoryFor(kSourceA, 100), {}, {}, {}, pruning);
 
@@ -1025,6 +1025,18 @@ TEST_F(StreamCompactorTest, SingleHostPruningStartsWithTwoSnapshots) {
                                kCluster, kSourceA),
                            floor));
     EXPECT_EQ("1", floor);
+    const auto root = ha::BuildBatchOpLogSnapshotRoot(kCluster, kSourceA);
+    const auto has_manifest = [&](const std::string& id) {
+        std::string contents;
+        return static_cast<bool>(store_->DownloadString(
+            ha::BuildBatchOpLogSnapshotManifestKey(root, id), contents));
+    };
+    ASSERT_TRUE(has_manifest("1-101"));
+    AppendBatch(kSourceA, {MakeRemoveEntry("key-3")});
+    ASSERT_EQ(ErrorCode::OK, compactor.RunOnce());
+    EXPECT_FALSE(has_manifest("1-101"));
+    EXPECT_TRUE(has_manifest("2-102"));
+    EXPECT_TRUE(has_manifest("3-103"));
 }
 
 TEST_F(StreamCompactorTest, RetainedReplicaRestoresAfterSourceLoss) {
