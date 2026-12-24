@@ -5108,8 +5108,12 @@ void MasterService::StartStreamSnapshotCompactor() {
         return;
     }
     try {
-        auto store = SnapshotObjectStore::Create(
-            ParseSnapshotObjectStoreType(snapshot_object_store_type_));
+        std::shared_ptr<SnapshotObjectStore> store =
+            stream_snapshot_object_store_;
+        if (!store) {
+            store = SnapshotObjectStore::Create(
+                ParseSnapshotObjectStoreType(snapshot_object_store_type_));
+        }
         BatchOpLogStreamCompactorGcOptions gc_opts;
         gc_opts.enabled = enable_stream_snapshot_gc_;
         gc_opts.max_prefixes_per_round = stream_snapshot_gc_max_prefixes_;
@@ -5182,6 +5186,11 @@ tl::expected<SnapshotObjectSlice, ErrorCode> MasterService::ReadStreamSnapshot(
         store = stream_snapshot_object_store_
                     ? stream_snapshot_object_store_
                     : snapshot_object_store_for_testing_;
+        if (!store && (snapshot_object_store_type_ == "local" ||
+                       snapshot_object_store_type_ == "LOCAL")) {
+            store = std::make_shared<LocalFileSnapshotObjectStore>();
+            stream_snapshot_object_store_ = store;
+        }
     }
     auto* local = dynamic_cast<LocalFileSnapshotObjectStore*>(store.get());
     if (!local) return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
@@ -5216,6 +5225,11 @@ tl::expected<bool, ErrorCode> MasterService::RetainStreamSnapshots(
         store = stream_snapshot_object_store_
                     ? stream_snapshot_object_store_
                     : snapshot_object_store_for_testing_;
+        if (!store && (snapshot_object_store_type_ == "local" ||
+                       snapshot_object_store_type_ == "LOCAL")) {
+            store = std::make_shared<LocalFileSnapshotObjectStore>();
+            stream_snapshot_object_store_ = store;
+        }
     }
     if (!store) return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
 
@@ -5283,26 +5297,30 @@ bool MasterService::ReplicateStreamSnapshotPair(const std::string& token,
     std::sort(members.begin(), members.end(), [](const auto& a, const auto& b) {
         return a.master_id < b.master_id;
     });
+    size_t eligible = 0;
+    size_t replicated = 0;
     for (const auto& member : members) {
         const auto host = SnapshotPeerHost(member);
         if (member.master_id == master_id_ || host.empty() ||
             host == self_host) {
             continue;
         }
+        ++eligible;
         const auto retained = inter_master_rpc_->RetainStreamSnapshots(
             member.master_id, cluster_id_, master_id_, token, latest, fallback);
         if (retained && *retained) {
+            ++replicated;
             LOG(INFO) << "Replicated stream snapshots: source=" << master_id_
                       << ", peer=" << member.master_id;
-            return true;
+            continue;
         }
+        LOG(WARNING) << "Stream snapshot replication failed: source="
+                     << master_id_ << ", peer=" << member.master_id;
         if (!retained) {
-            LOG(WARNING) << "Stream snapshot replication failed: source="
-                         << master_id_ << ", peer=" << member.master_id
-                         << ", err=" << toString(retained.error());
+            LOG(WARNING) << "Replication error: " << toString(retained.error());
         }
     }
-    return false;
+    return eligible != 0 && replicated == eligible;
 }
 
 TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {

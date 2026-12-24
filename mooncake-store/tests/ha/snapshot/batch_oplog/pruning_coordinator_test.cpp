@@ -110,7 +110,8 @@ class FakeBackend final : public HaKvBackend {
 class RecordingObjectStore final : public SnapshotObjectStore {
    public:
     tl::expected<void, std::string> UploadBuffer(
-        const std::string&, const std::vector<uint8_t>&) override {
+        const std::string& key, const std::vector<uint8_t>& bytes) override {
+        objects[key] = bytes;
         return {};
     }
 
@@ -127,9 +128,9 @@ class RecordingObjectStore final : public SnapshotObjectStore {
         return {};
     }
 
-    tl::expected<void, std::string> UploadString(const std::string&,
-                                                 const std::string&) override {
-        return {};
+    tl::expected<void, std::string> UploadString(
+        const std::string& key, const std::string& value) override {
+        return UploadBuffer(key, {value.begin(), value.end()});
     }
 
     tl::expected<void, std::string> DownloadString(
