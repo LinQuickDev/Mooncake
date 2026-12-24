@@ -5098,8 +5098,8 @@ void MasterService::StartStreamSnapshotCompactor() {
         gc_opts.version_guard = stream_snapshot_guard_;
         auto compactor = std::make_unique<BatchOpLogStreamCompactor>(
             *batch_oplog_kv_backend_, *store, cluster_id_, master_id_,
-            snapshot_interval_seconds_, snapshot_chunk_object_count_, {},
-            gc_opts);
+            snapshot_interval_seconds_, snapshot_chunk_object_count_,
+            BatchOpLogStreamCompactor::LeaseFactory{}, gc_opts);
         compactor->Start();
         stream_snapshot_object_store_ = std::move(store);
         stream_snapshot_compactor_ = std::move(compactor);

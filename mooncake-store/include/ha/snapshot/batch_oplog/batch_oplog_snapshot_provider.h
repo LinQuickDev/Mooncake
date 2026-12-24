@@ -58,7 +58,8 @@ class BatchOpLogSnapshotProvider final {
         std::string cluster_id, HaKvBackend& backend,
         SnapshotObjectStore& object_store, std::string snapshot_root,
         std::string source_id = std::string(),
-        std::shared_ptr<SnapshotVersionGuard> version_guard = nullptr);
+        std::shared_ptr<SnapshotVersionGuard> version_guard = nullptr,
+        std::string lock_file_path = {});
 
     // When target_durable_prefix is non-null, suffix replay converges to that
     // fixed durable prefix instead of chasing newly arriving durable prefixes;
