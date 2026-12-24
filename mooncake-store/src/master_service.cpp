@@ -64,6 +64,7 @@
 #include "ha/oplog/oplog_batch_standby_reader.h"
 #include "hot_standby_service.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
+#include "ha/snapshot/batch_oplog/batch_oplog_snapshot_gc.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_pruning_coordinator.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_stream_compactor.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
@@ -5278,6 +5279,18 @@ tl::expected<bool, ErrorCode> MasterService::RetainStreamSnapshots(
     };
     if (!retain(latest) || !retain(fallback) || cancelled()) {
         return tl::make_unexpected(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
+    }
+    auto retention_lease = SnapshotMaintenanceLease::MakeForRetention(
+        cluster, token, 1, source_id);
+    PerStreamSnapshotGcOptions gc_options;
+    gc_options.version_guard = std::make_shared<SnapshotVersionGuard>();
+    BatchOpLogSnapshotGc gc(backend, *store, cluster, root, source_id);
+    size_t deleted = 0;
+    const auto gc_error =
+        gc.RunPerStream(*retention_lease, gc_options, deleted, cancelled);
+    if (gc_error != ErrorCode::OK) {
+        LOG(WARNING) << "Remote snapshot replica GC deferred: source="
+                     << source_id << ", err=" << toString(gc_error);
     }
     return true;
 #endif

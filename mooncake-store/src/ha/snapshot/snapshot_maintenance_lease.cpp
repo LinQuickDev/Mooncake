@@ -31,6 +31,15 @@ SnapshotMaintenanceLease::MakeForTesting(std::string cluster_id,
                                          std::string owner_token,
                                          EtcdRevisionId create_revision,
                                          std::string source_id) {
+    return MakeForRetention(std::move(cluster_id), std::move(owner_token),
+                            create_revision, std::move(source_id));
+}
+
+std::unique_ptr<SnapshotMaintenanceLease>
+SnapshotMaintenanceLease::MakeForRetention(std::string cluster_id,
+                                           std::string owner_token,
+                                           EtcdRevisionId create_revision,
+                                           std::string source_id) {
     return std::unique_ptr<SnapshotMaintenanceLease>(
         new SnapshotMaintenanceLease(
             std::move(cluster_id), std::move(source_id), std::move(owner_token),

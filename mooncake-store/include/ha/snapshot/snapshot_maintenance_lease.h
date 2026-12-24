@@ -35,6 +35,13 @@ class SnapshotMaintenanceLease {
         EtcdRevisionId lock_create_revision = 1,
         std::string source_id = std::string());
 
+    // Local view of a lease already held by a publishing peer. Used only for
+    // retention validation and replica GC; no etcd session is acquired.
+    static std::unique_ptr<SnapshotMaintenanceLease> MakeForRetention(
+        std::string cluster_id, std::string owner_token,
+        EtcdRevisionId lock_create_revision = 1,
+        std::string source_id = std::string());
+
    private:
     SnapshotMaintenanceLease(std::string cluster_id, std::string source_id,
                              std::string owner_token, bool testing,
