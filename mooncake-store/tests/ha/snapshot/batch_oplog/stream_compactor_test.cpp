@@ -1116,6 +1116,47 @@ TEST_F(StreamCompactorTest, RealEtcdContinuousWritesStayBoundedAndRecover) {
 }
 #endif
 
+TEST_F(StreamCompactorTest, PruningOneStreamDoesNotTouchAnother) {
+    BatchOpLogStreamCompactorPruningOptions pruning;
+    pruning.enabled = true;
+    pruning.round_interval = std::chrono::milliseconds(0);
+    BatchOpLogStreamCompactor compactor_a(
+        backend_, *fault_store_, kCluster, kSourceA,
+        /*snapshot_interval_seconds=*/60, /*chunk_object_count=*/2,
+        LeaseFactoryFor(kSourceA, 100), {}, {}, {}, pruning);
+    BatchOpLogStreamCompactor compactor_b(
+        backend_, *fault_store_, kCluster, kSourceB,
+        /*snapshot_interval_seconds=*/60, /*chunk_object_count=*/2,
+        LeaseFactoryFor(kSourceB, 300), {}, {}, {}, pruning);
+
+    AppendBatch(kSourceA, {MakeRemoveEntry("a-1")});
+    ASSERT_EQ(ErrorCode::OK, compactor_a.RunOnce());
+    AppendBatch(kSourceA, {MakeRemoveEntry("a-2")});
+    ASSERT_EQ(ErrorCode::OK, compactor_a.RunOnce());
+    AppendBatch(kSourceB, {MakeRemoveEntry("b-1")});
+    ASSERT_EQ(ErrorCode::OK, compactor_b.RunOnce());
+
+    std::string floor;
+    ASSERT_EQ(ErrorCode::OK,
+              backend_.Get(ha::BuildBatchOpLogSnapshotCompactionFloorKey(
+                               kCluster, kSourceA),
+                           floor));
+    EXPECT_EQ("1", floor);
+    EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST,
+              backend_.Get(ha::BuildBatchOpLogSnapshotCompactionFloorKey(
+                               kCluster, kSourceB),
+                           floor));
+    EXPECT_EQ(1u, backend_.BatchCount(kSourceA));
+    EXPECT_EQ(1u, backend_.BatchCount(kSourceB));
+    std::string ignored;
+    EXPECT_EQ(
+        ErrorCode::OK,
+        backend_.Get(BuildBatchRecordKey(kCluster, 2, kSourceA), ignored));
+    EXPECT_EQ(
+        ErrorCode::OK,
+        backend_.Get(BuildBatchRecordKey(kCluster, 1, kSourceB), ignored));
+}
+
 TEST_F(StreamCompactorTest, MemoryBudgetSkipsPublicationAndAllowsRetry) {
     AppendBatch(kSourceA, {MakeRemoveEntry("key")});
     BatchOpLogStreamCompactorResourceOptions resources;
