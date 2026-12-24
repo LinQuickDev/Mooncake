@@ -220,7 +220,9 @@ ErrorCode BatchOpLogPruningCoordinator::Run(
             ? std::numeric_limits<uint64_t>::max()
             : floor + max_batches_per_round;
     candidate = std::min(candidate, round_ceiling);
-    if (floor_exists && candidate <= floor) {
+    // A committed floor does not prove that the subsequent range delete
+    // succeeded. Revalidate the snapshots and fences before retrying it.
+    if (floor_exists && candidate == floor && !delete_batches) {
         return metric_timer.Success(ErrorCode::OK);
     }
 

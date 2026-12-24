@@ -930,8 +930,9 @@ TEST_F(StreamCompactorTest, RemoteRetentionGatesOldSnapshotGc) {
         fallbacks.emplace_back(fallback);
         return calls >= 3;
     };
+    // GC requires the local base path for its cross-process lock.
     BatchOpLogStreamCompactor compactor(
-        backend_, *fault_store_, kCluster, kSourceA,
+        backend_, *store_, kCluster, kSourceA,
         /*snapshot_interval_seconds=*/60, /*chunk_object_count=*/2,
         LeaseFactoryFor(kSourceA, 100), gc, {}, replication);
     const std::string first_manifest = ha::BuildBatchOpLogSnapshotManifestKey(
