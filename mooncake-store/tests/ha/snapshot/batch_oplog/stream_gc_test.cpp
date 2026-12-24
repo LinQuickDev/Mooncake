@@ -1325,7 +1325,11 @@ TEST_F(StreamSnapshotGcTest, NonLocalBackendOrLockFailureNeverDeletes) {
     // (b) Lock path occupied by a directory -> open(O_RDWR) fails EISDIR.
     const std::string lock_path = BuildLocalStreamLockPath(*store_, root);
     ASSERT_FALSE(lock_path.empty());
-    std::filesystem::create_directories(lock_path);
+    // ProduceGenerations has finished and released the fixture's lock file.
+    // Replace it only in this private test directory to force EISDIR.
+    ASSERT_TRUE(std::filesystem::is_regular_file(lock_path));
+    ASSERT_TRUE(std::filesystem::remove(lock_path));
+    ASSERT_TRUE(std::filesystem::create_directory(lock_path));
     deleted = 99;
     EXPECT_EQ(
         ErrorCode::UNAVAILABLE_IN_CURRENT_MODE,
