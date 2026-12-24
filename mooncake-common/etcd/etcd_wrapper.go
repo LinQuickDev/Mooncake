@@ -453,9 +453,14 @@ func EtcdStoreDefragWrapper(errMsg **C.char) int {
 		*errMsg = C.CString("etcd store client not initialized")
 		return -1
 	}
+	endpoints := cli.Endpoints()
+	if len(endpoints) == 0 {
+		*errMsg = C.CString("etcd store client has no endpoints")
+		return -1
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
-	if _, err := cli.Defragment(ctx); err != nil {
+	if _, err := cli.Defragment(ctx, endpoints[0]); err != nil {
 		*errMsg = C.CString(err.Error())
 		return -1
 	}
