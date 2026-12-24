@@ -1027,36 +1027,35 @@ TEST_F(StreamCompactorTest, SingleHostPruningStartsWithTwoSnapshots) {
 }
 
 TEST_F(StreamCompactorTest, RetainedReplicaRestoresAfterSourceLoss) {
+    const std::string root =
+        ha::BuildBatchOpLogSnapshotRoot(kCluster, kSourceA);
+    LocalFileSnapshotObjectStore replica(root_ + "/replica");
+    BatchOpLogStreamCompactorReplicationOptions replication;
+    replication.required = true;
+    replication.retain = [&](std::string_view, std::string_view latest,
+                             std::string_view fallback) {
+        const auto copy = [&](std::string_view pointer) {
+            return RetainBatchOpLogSnapshot(*store_, replica, root,
+                                            std::string(pointer),
+                                            [] { return false; });
+        };
+        return copy(latest) && (fallback.empty() || copy(fallback));
+    };
     BatchOpLogStreamCompactorPruningOptions pruning;
     pruning.enabled = true;
     pruning.round_interval = std::chrono::milliseconds(0);
     BatchOpLogStreamCompactor compactor(
         backend_, *fault_store_, kCluster, kSourceA,
         /*snapshot_interval_seconds=*/60, /*chunk_object_count=*/2,
-        LeaseFactoryFor(kSourceA, 100), {}, {}, {}, pruning);
-    AppendBatch(kSourceA, {MakeRemoveEntry("key-1")});
+        LeaseFactoryFor(kSourceA, 100), {}, {}, replication, pruning);
+    AppendBatch(kSourceA, {MakePutEntry("key-1", 1024, 11, "seg-1")});
     ASSERT_EQ(ErrorCode::OK, compactor.RunOnce());
-    AppendBatch(kSourceA, {MakeRemoveEntry("key-2")});
+    AppendBatch(kSourceA, {MakePutEntry("key-2", 2048, 12, "seg-1")});
     ASSERT_EQ(ErrorCode::OK, compactor.RunOnce());
-
-    const std::string root =
-        ha::BuildBatchOpLogSnapshotRoot(kCluster, kSourceA);
-    std::string latest;
-    std::string fallback;
-    ASSERT_EQ(ErrorCode::OK, backend_.Get(ha::BuildBatchOpLogSnapshotLatestKey(
-                                              kCluster, kSourceA),
-                                          latest));
+    std::string ignored;
     ASSERT_EQ(
-        ErrorCode::OK,
-        backend_.Get(ha::BuildBatchOpLogSnapshotFallbackKey(kCluster, kSourceA),
-                     fallback));
-    const std::string replica_path = root_ + "-replica";
-    LocalFileSnapshotObjectStore replica(replica_path);
-    const auto active = [] { return false; };
-    ASSERT_TRUE(
-        RetainBatchOpLogSnapshot(*store_, replica, root, latest, active));
-    ASSERT_TRUE(
-        RetainBatchOpLogSnapshot(*store_, replica, root, fallback, active));
+        ErrorCode::ETCD_KEY_NOT_EXIST,
+        backend_.Get(BuildBatchRecordKey(kCluster, 1, kSourceA), ignored));
     ASSERT_TRUE(store_->DeleteObjectsWithPrefix(root));
 
     BatchOpLogSnapshotProvider provider(kCluster, backend_, replica, root,
@@ -1067,15 +1066,25 @@ TEST_F(StreamCompactorTest, RetainedReplicaRestoresAfterSourceLoss) {
     ASSERT_TRUE(restored) << toString(restored.error());
     EXPECT_TRUE(restored->from_snapshot);
     EXPECT_EQ(2u, restored->last_applied_batch_id);
-    EXPECT_EQ(0u, metadata.GetKeyCount());
-    std::filesystem::remove_all(replica_path);
+    EXPECT_EQ(2u, metadata.GetKeyCount());
+    const auto first = metadata.GetMetadata("key-1");
+    const auto second = metadata.GetMetadata("key-2");
+    ASSERT_TRUE(first);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(1024u, first->size);
+    EXPECT_EQ(2048u, second->size);
 }
 
 #ifdef STORE_USE_ETCD
 TEST_F(StreamCompactorTest, RealEtcdContinuousWritesStayBoundedAndRecover) {
-    constexpr char endpoints[] = "127.0.0.1:2379";
+    // Compact and Defrag affect the entire etcd instance, across namespaces.
+    const char* endpoints = std::getenv("MOONCAKE_TEST_DISPOSABLE_ETCD");
+    if (!endpoints || !*endpoints) {
+        GTEST_SKIP()
+            << "Set MOONCAKE_TEST_DISPOSABLE_ETCD to an isolated endpoint";
+    }
     if (EtcdHelper::ConnectToEtcdStoreClient(endpoints) != ErrorCode::OK) {
-        GTEST_SKIP() << "etcd is not available";
+        FAIL() << "etcd is not available";
     }
     const std::string cluster =
         "stream-compactor-soak-" + std::to_string(getpid());
@@ -1085,7 +1094,7 @@ TEST_F(StreamCompactorTest, RealEtcdContinuousWritesStayBoundedAndRecover) {
     std::string ignored;
     const auto probe = backend.Get(root + "probe", ignored);
     if (probe != ErrorCode::OK && probe != ErrorCode::ETCD_KEY_NOT_EXIST) {
-        GTEST_SKIP() << "etcd is not reachable";
+        FAIL() << "etcd is not reachable";
     }
     ASSERT_EQ(ErrorCode::OK, backend.DeleteRange(root, root + "\xff"));
 
