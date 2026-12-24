@@ -31,6 +31,7 @@
 #include "ha/oplog/oplog_batch_storage.h"
 #include "ha/oplog/oplog_batch_types.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_gc.h"
+#include "ha/snapshot/batch_oplog/batch_oplog_pruning_coordinator.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_publisher.h"
 #include "ha/snapshot/batch_oplog/codec.h"
@@ -1023,6 +1024,51 @@ TEST_F(StreamCompactorTest, SingleHostPruningStartsWithTwoSnapshots) {
                                kCluster, kSourceA),
                            floor));
     EXPECT_EQ("1", floor);
+}
+
+TEST_F(StreamCompactorTest, RetainedReplicaRestoresAfterSourceLoss) {
+    BatchOpLogStreamCompactorPruningOptions pruning;
+    pruning.enabled = true;
+    pruning.round_interval = std::chrono::milliseconds(0);
+    BatchOpLogStreamCompactor compactor(
+        backend_, *fault_store_, kCluster, kSourceA,
+        /*snapshot_interval_seconds=*/60, /*chunk_object_count=*/2,
+        LeaseFactoryFor(kSourceA, 100), {}, {}, {}, pruning);
+    AppendBatch(kSourceA, {MakeRemoveEntry("key-1")});
+    ASSERT_EQ(ErrorCode::OK, compactor.RunOnce());
+    AppendBatch(kSourceA, {MakeRemoveEntry("key-2")});
+    ASSERT_EQ(ErrorCode::OK, compactor.RunOnce());
+
+    const std::string root =
+        ha::BuildBatchOpLogSnapshotRoot(kCluster, kSourceA);
+    std::string latest;
+    std::string fallback;
+    ASSERT_EQ(ErrorCode::OK, backend_.Get(ha::BuildBatchOpLogSnapshotLatestKey(
+                                              kCluster, kSourceA),
+                                          latest));
+    ASSERT_EQ(
+        ErrorCode::OK,
+        backend_.Get(ha::BuildBatchOpLogSnapshotFallbackKey(kCluster, kSourceA),
+                     fallback));
+    const std::string replica_path = root_ + "-replica";
+    LocalFileSnapshotObjectStore replica(replica_path);
+    const auto active = [] { return false; };
+    ASSERT_TRUE(
+        RetainBatchOpLogSnapshot(*store_, replica, root, latest, active));
+    ASSERT_TRUE(
+        RetainBatchOpLogSnapshot(*store_, replica, root, fallback, active));
+    ASSERT_TRUE(store_->DeleteObjectsWithPrefix(root));
+
+    BatchOpLogSnapshotProvider provider(kCluster, backend_, replica, root,
+                                        kSourceA);
+    StandbyMetadataStore metadata;
+    StandbySegmentRegistry registry;
+    auto restored = provider.RestoreBaseline(metadata, registry);
+    ASSERT_TRUE(restored) << toString(restored.error());
+    EXPECT_TRUE(restored->from_snapshot);
+    EXPECT_EQ(2u, restored->last_applied_batch_id);
+    EXPECT_EQ(0u, metadata.GetKeyCount());
+    std::filesystem::remove_all(replica_path);
 }
 
 #ifdef STORE_USE_ETCD
