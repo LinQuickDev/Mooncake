@@ -25,9 +25,11 @@ bool InspectArtifact(SnapshotObjectStore& store, const std::string& key,
     if (size == 0 || !inspection || inspection->stored_size != size)
         return false;
     if (inspection->crc32c && *inspection->crc32c != crc) return false;
-    // Ordinary artifacts retain their pre-publication readback policy.
-    // Object lifecycle records also need content evidence before log pruning.
-    if (!retained && (!require_checksum || inspection->crc32c)) return true;
+    // Local inspection reports only file size. A same-size corruption must
+    // block floor advancement even when the separate GC sweep was skipped.
+    if (!retained &&
+        (inspection->crc32c || (!require_checksum && !store.LocalBasePath())))
+        return true;
     std::vector<uint8_t> bytes;
     const auto verify = [&] {
         return bytes.size() == size &&

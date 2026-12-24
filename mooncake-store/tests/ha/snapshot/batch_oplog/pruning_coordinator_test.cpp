@@ -169,7 +169,11 @@ class RecordingObjectStore final : public SnapshotObjectStore {
     }
 
     std::string GetConnectionInfo() const override { return "test"; }
+    std::optional<std::string> LocalBasePath() const override {
+        return local_path;
+    }
 
+    std::optional<std::string> local_path;
     bool checksums{true}, bad_checksum{false}, inspection_error{false};
     size_t buffer_downloads{0};
     std::string failed_download_key;
@@ -468,6 +472,22 @@ TEST_F(PruningTest, InspectionUnknownOrChecksumMismatchFailsClosed) {
     store.inspection_error = true;
     EXPECT_NE(ErrorCode::OK, Run());
     EXPECT_EQ(0u, backend.delete_count);
+}
+
+TEST_F(PruningTest, SameSizeLocalCorruptionBlocksPruningWithoutStoredChecksum) {
+    store.local_path = "/local";
+    store.checksums = false;
+    const auto key =
+        ha::BuildBatchOpLogSnapshotObjectChunkKey("snapshots", "10-101", 0);
+    auto& chunk = store.objects.at(key);
+    ASSERT_EQ(1u, chunk.size());
+    chunk[0] ^= 1;
+    EXPECT_EQ(ErrorCode::INTERNAL_ERROR, Run());
+    EXPECT_EQ(0u, backend.values.count(floor_key));
+    EXPECT_EQ(0u, backend.delete_count);
+    chunk[0] ^= 1;
+    EXPECT_EQ(ErrorCode::OK, Run());
+    EXPECT_EQ(1u, backend.delete_count);
 }
 
 TEST_F(PruningTest, UnsupportedChecksumNeverDownloadsChunkBodies) {

@@ -1086,6 +1086,29 @@ TEST_F(StreamCompactorTest, RetainedReplicaRestoresAfterSourceLoss) {
     ASSERT_TRUE(second);
     EXPECT_EQ(1024u, first->size);
     EXPECT_EQ(2048u, second->size);
+
+    // With the source and batch 1 gone, only the retained fallback plus
+    // batch 2 can reconstruct both objects if the latest manifest is lost.
+    std::string latest;
+    ASSERT_EQ(ErrorCode::OK, backend_.Get(ha::BuildBatchOpLogSnapshotLatestKey(
+                                              kCluster, kSourceA),
+                                          latest));
+    const auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(latest);
+    ASSERT_TRUE(descriptor);
+    ASSERT_TRUE(replica.UploadString(descriptor->manifest_key, "corrupted"));
+    StandbyMetadataStore replayed;
+    StandbySegmentRegistry replayed_registry;
+    const auto recovered =
+        provider.RestoreBaseline(replayed, replayed_registry);
+    ASSERT_TRUE(recovered) << toString(recovered.error());
+    EXPECT_TRUE(recovered->from_snapshot);
+    EXPECT_EQ(2u, recovered->last_applied_batch_id);
+    const auto baseline = replayed.GetMetadata("key-1");
+    const auto suffix = replayed.GetMetadata("key-2");
+    ASSERT_TRUE(baseline);
+    ASSERT_TRUE(suffix);
+    EXPECT_EQ(1024u, baseline->size);
+    EXPECT_EQ(2048u, suffix->size);
 }
 
 #ifdef STORE_USE_ETCD
