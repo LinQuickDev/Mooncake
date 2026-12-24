@@ -290,7 +290,7 @@ size_t StandbyMetadataStore::EstimateMemoryBytes() const {
             AddSaturated(total, sizeof(key) + sizeof(metadata) + sizeof(void*));
             AddString(total, key);
             AddString(total, metadata.group_id);
-            AddString(total, metadata.session_id);
+            if (metadata.session_id) AddString(total, *metadata.session_id);
             AddSaturated(total, metadata.replicas.capacity() *
                                     sizeof(Replica::Descriptor));
         }
