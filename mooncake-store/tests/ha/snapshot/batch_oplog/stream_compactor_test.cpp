@@ -1067,6 +1067,13 @@ TEST_F(StreamCompactorTest, RealEtcdContinuousWritesStayBoundedAndRecover) {
             backend.Put(BuildDurablePrefixKey(cluster, source),
                         EncodeDurablePrefix({.batch_id = id, .last_seq = id})));
         ASSERT_EQ(ErrorCode::OK, compactor.RunOnce()) << id;
+        std::vector<KvPair> live_batches;
+        ASSERT_EQ(
+            ErrorCode::OK,
+            backend.Range(BuildBatchRecordKey(cluster, 0, source),
+                          BuildBatchRecordKey(cluster, kBatches + 1, source), 0,
+                          live_batches));
+        EXPECT_EQ(1u, live_batches.size()) << id;
     }
 
     for (uint64_t id = 1; id < kBatches; ++id) {
