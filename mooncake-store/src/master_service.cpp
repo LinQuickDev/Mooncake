@@ -72,6 +72,7 @@
 #include "ha/snapshot/object/backends/local/local_file_snapshot_object_store.h"
 #include "ha/snapshot/object/peer_snapshot_object_store.h"
 #include "ha/snapshot/object/snapshot_object_store.h"
+#include "ha/snapshot/snapshot_maintenance_lease.h"
 #include "types.h"
 #include "common/zstd_util.h"
 #include "common/file_util.h"
