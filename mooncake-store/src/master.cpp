@@ -490,9 +490,7 @@ DEFINE_bool(enable_oplog_snapshot, false,
 DEFINE_bool(
     enable_oplog_pruning, false,
     "Enable per-master OpLog deletion and local snapshot GC after verified "
-    "snapshot retention");
-DEFINE_string(oplog_deployment_mode, "multi",
-              "OpLog snapshot deployment mode: multi (default) or single");
+    "local snapshot persistence");
 DEFINE_uint64(weight_import_idle_timeout_ms, 5 * 60 * 1000,
               "Abort managed weight imports after this many milliseconds "
               "without accepted member writes");
@@ -849,9 +847,6 @@ void InitMasterConf(const mooncake::DefaultConfig& default_config,
     default_config.GetBool("enable_oplog_pruning",
                            &master_config.enable_oplog_pruning,
                            FLAGS_enable_oplog_pruning);
-    default_config.GetString("oplog_deployment_mode",
-                             &master_config.oplog_deployment_mode,
-                             FLAGS_oplog_deployment_mode);
     default_config.GetUInt64("weight_import_idle_timeout_ms",
                              &master_config.weight_import_idle_timeout_ms,
                              FLAGS_weight_import_idle_timeout_ms);
@@ -1447,11 +1442,6 @@ void LoadConfigFromCmdline(mooncake::MasterConfig& master_config,
         !conf_set) {
         master_config.enable_oplog_pruning = FLAGS_enable_oplog_pruning;
     }
-    if ((google::GetCommandLineFlagInfo("oplog_deployment_mode", &info) &&
-         !info.is_default) ||
-        !conf_set) {
-        master_config.oplog_deployment_mode = FLAGS_oplog_deployment_mode;
-    }
     if ((google::GetCommandLineFlagInfo("weight_import_idle_timeout_ms",
                                         &info) &&
          !info.is_default) ||
@@ -2038,7 +2028,6 @@ int main(int argc, char* argv[]) {
         << master_config.weight_management_oplog_capability_confirmed
         << ", enable_oplog_snapshot=" << master_config.enable_oplog_snapshot
         << ", enable_oplog_pruning=" << master_config.enable_oplog_pruning
-        << ", oplog_deployment_mode=" << master_config.oplog_deployment_mode
         << ", snapshot_chunk_object_count="
         << master_config.snapshot_chunk_object_count
         << ", enable_offload=" << master_config.enable_offload

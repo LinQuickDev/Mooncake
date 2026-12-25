@@ -15,7 +15,6 @@
 #include <ylt/util/tl/expected.hpp>
 
 #include "cvm/cvm_types.h"
-#include "ha/snapshot/object/snapshot_object_store.h"
 #include "metadata_store.h"
 #include "rpc_client_io_context.h"
 #include "rpc_types.h"
@@ -87,15 +86,6 @@ class InterMasterRpcClient {
     // Handshakes every known member except `self_master_id` (logging-only
     // helper for startup verification). Returns the number of successes.
     size_t HandshakeAll(const std::string& self_master_id);
-
-    tl::expected<SnapshotObjectSlice, ErrorCode> ReadStreamSnapshot(
-        const std::string& peer, const std::string& cluster,
-        const std::string& source_id, const std::string& key, uint64_t offset,
-        uint64_t length);
-    tl::expected<bool, ErrorCode> RetainStreamSnapshots(
-        const std::string& peer, const std::string& cluster,
-        const std::string& source_id, const std::string& token,
-        const std::string& latest, const std::string& fallback);
 
     // ----- Allocation forwarding (CVM plan B phase 2) -----
 

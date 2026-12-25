@@ -33,13 +33,6 @@ struct BatchOpLogStreamCompactorResourceOptions {
     uint64_t max_restore_entries_per_second{100000};
 };
 
-struct BatchOpLogStreamCompactorReplicationOptions {
-    bool required{false};
-    std::function<bool(std::string_view token, std::string_view latest,
-                       std::string_view fallback)>
-        retain;
-};
-
 struct BatchOpLogStreamCompactorPruningOptions {
     bool enabled{false};
     uint64_t max_batches_per_round{5000};
@@ -48,7 +41,8 @@ struct BatchOpLogStreamCompactorPruningOptions {
 
 // Builds and publishes batch OpLog snapshots for one per-master OpLog stream
 // on its owning (serving) master. Restores into private temporary state and
-// deletes batches only when pruning is explicitly enabled after retention.
+// deletes batches only when pruning is explicitly enabled after local
+// snapshot persistence.
 class BatchOpLogStreamCompactor {
    public:
     using LeaseFactory =
@@ -61,8 +55,6 @@ class BatchOpLogStreamCompactor {
         LeaseFactory lease_factory = {},
         const BatchOpLogStreamCompactorGcOptions& gc_options = {},
         const BatchOpLogStreamCompactorResourceOptions& resource_options = {},
-        const BatchOpLogStreamCompactorReplicationOptions& replication_options =
-            {},
         const BatchOpLogStreamCompactorPruningOptions& pruning_options = {});
     ~BatchOpLogStreamCompactor();
 
@@ -93,9 +85,8 @@ class BatchOpLogStreamCompactor {
     LeaseFactory lease_factory_;
     BatchOpLogStreamCompactorGcOptions gc_options_;
     BatchOpLogStreamCompactorResourceOptions resource_options_;
-    BatchOpLogStreamCompactorReplicationOptions replication_options_;
     BatchOpLogStreamCompactorPruningOptions pruning_options_;
-    bool replication_pending_{false};
+    uint64_t last_pruned_floor_{0};
 
     mutable std::mutex mutex_;
     std::condition_variable cv_;

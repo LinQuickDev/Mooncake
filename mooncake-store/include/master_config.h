@@ -146,7 +146,6 @@ struct MasterConfig {
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
     bool enable_oplog_pruning = false;
-    std::string oplog_deployment_mode = "multi";
     uint64_t snapshot_chunk_object_count = 1000000;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
@@ -328,7 +327,6 @@ class MasterServiceSupervisorConfig {
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
     bool enable_oplog_pruning = false;
-    std::string oplog_deployment_mode = "multi";
     uint64_t snapshot_chunk_object_count = 1000000;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
@@ -536,7 +534,6 @@ class MasterServiceSupervisorConfig {
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         enable_oplog_pruning = config.enable_oplog_pruning;
-        oplog_deployment_mode = config.oplog_deployment_mode;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
@@ -755,7 +752,6 @@ class WrappedMasterServiceConfig {
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
     bool enable_oplog_pruning = false;
-    std::string oplog_deployment_mode = "multi";
     uint64_t snapshot_chunk_object_count = 1000000;
     int oplog_poll_interval_ms = 1000;
     uint32_t oplog_batch_max_entries = 1024;
@@ -892,7 +888,6 @@ class WrappedMasterServiceConfig {
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         enable_oplog_pruning = config.enable_oplog_pruning;
-        oplog_deployment_mode = config.oplog_deployment_mode;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
@@ -1038,7 +1033,6 @@ class WrappedMasterServiceConfig {
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         enable_oplog_pruning = config.enable_oplog_pruning;
-        oplog_deployment_mode = config.oplog_deployment_mode;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
@@ -1116,7 +1110,6 @@ class MasterServiceConfigBuilder {
     uint64_t weight_import_idle_timeout_ms_ = 5 * 60 * 1000;
     bool enable_oplog_snapshot_ = false;
     bool enable_oplog_pruning_ = false;
-    std::string oplog_deployment_mode_ = "multi";
     uint64_t snapshot_chunk_object_count_ = 1000000;
     int oplog_poll_interval_ms_ = 1000;
     uint32_t oplog_batch_max_entries_ = 1024;
@@ -1290,11 +1283,6 @@ class MasterServiceConfigBuilder {
 
     MasterServiceConfigBuilder& set_enable_oplog_pruning(bool enable) {
         enable_oplog_pruning_ = enable;
-        return *this;
-    }
-
-    MasterServiceConfigBuilder& set_oplog_deployment_mode(std::string mode) {
-        oplog_deployment_mode_ = std::move(mode);
         return *this;
     }
 
@@ -1529,7 +1517,6 @@ class MasterServiceConfig {
     uint64_t weight_import_idle_timeout_ms = 5 * 60 * 1000;
     bool enable_oplog_snapshot = false;
     bool enable_oplog_pruning = false;
-    std::string oplog_deployment_mode = "multi";
     bool enable_stream_snapshot_gc = false;
     uint64_t stream_snapshot_gc_max_prefixes = 8;
     uint64_t snapshot_chunk_object_count = 1000000;
@@ -1664,7 +1651,6 @@ class MasterServiceConfig {
         weight_import_idle_timeout_ms = config.weight_import_idle_timeout_ms;
         enable_oplog_snapshot = config.enable_oplog_snapshot;
         enable_oplog_pruning = config.enable_oplog_pruning;
-        oplog_deployment_mode = config.oplog_deployment_mode;
         snapshot_chunk_object_count = config.snapshot_chunk_object_count;
         oplog_poll_interval_ms = config.oplog_poll_interval_ms;
         oplog_batch_max_entries = config.oplog_batch_max_entries;
@@ -1750,7 +1736,6 @@ inline MasterServiceConfig MasterServiceConfigBuilder::build() const {
     config.weight_import_idle_timeout_ms = weight_import_idle_timeout_ms_;
     config.enable_oplog_snapshot = enable_oplog_snapshot_;
     config.enable_oplog_pruning = enable_oplog_pruning_;
-    config.oplog_deployment_mode = oplog_deployment_mode_;
     config.snapshot_chunk_object_count = snapshot_chunk_object_count_;
     config.oplog_poll_interval_ms = oplog_poll_interval_ms_;
     config.oplog_batch_max_entries = oplog_batch_max_entries_;

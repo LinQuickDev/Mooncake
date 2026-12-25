@@ -432,14 +432,6 @@ class WrappedMasterService {
     tl::expected<InterMasterHandshakeResponse, ErrorCode>
     InterMasterHandshake();
 
-    tl::expected<SnapshotObjectSlice, ErrorCode> InterMasterReadStreamSnapshot(
-        const std::string& cluster, const std::string& source_id,
-        const std::string& key, uint64_t offset, uint64_t length);
-    tl::expected<bool, ErrorCode> InterMasterRetainStreamSnapshots(
-        const std::string& cluster, const std::string& source_id,
-        const std::string& token, const std::string& latest,
-        const std::string& fallback);
-
     // Current number of CVM slots owned by this submaster (0 until the
     // ownership resolver has populated the local lookup). Forwarded to the
     // wrapped MasterService for use by periodic admin metrics reporting.

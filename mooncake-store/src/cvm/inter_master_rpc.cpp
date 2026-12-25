@@ -105,8 +105,8 @@ void InterMasterRpcClient::UpdateMembers(
         }
         members_ = std::move(next);
         LOG(INFO) << "InterMasterRpc members updated: total=" << members_.size()
-                  << ", joined=[" << JoinStrings(joined) << "], left=["
-                  << JoinStrings(left) << "]";
+                  << ", joined=[" << JoinStrings(joined)
+                  << "], left=[" << JoinStrings(left) << "]";
     }
 }
 
@@ -154,7 +154,8 @@ size_t InterMasterRpcClient::HandshakeAll(const std::string& self_master_id) {
         if (result.has_value()) {
             ++ok_count;
             LOG(INFO) << "InterMasterRpc handshake ok: peer="
-                      << result.value().master_id << " address=" << m.address
+                      << result.value().master_id
+                      << " address=" << m.address
                       << " lease_id=" << result.value().lease_id
                       << " owned_slots=" << result.value().owned_slot_count
                       << " version=" << result.value().version;
@@ -165,34 +166,6 @@ size_t InterMasterRpcClient::HandshakeAll(const std::string& self_master_id) {
         }
     }
     return ok_count;
-}
-
-tl::expected<SnapshotObjectSlice, ErrorCode>
-InterMasterRpcClient::ReadStreamSnapshot(const std::string& peer,
-                                         const std::string& cluster,
-                                         const std::string& source_id,
-                                         const std::string& key,
-                                         uint64_t offset, uint64_t length) {
-    auto address = ResolveAddress(peer);
-    if (!address) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return invoke_rpc<&WrappedMasterService::InterMasterReadStreamSnapshot,
-                      SnapshotObjectSlice>(*address, cluster, source_id, key,
-                                           offset, length);
-}
-
-tl::expected<bool, ErrorCode> InterMasterRpcClient::RetainStreamSnapshots(
-    const std::string& peer, const std::string& cluster,
-    const std::string& source_id, const std::string& token,
-    const std::string& latest, const std::string& fallback) {
-    auto address = ResolveAddress(peer);
-    if (!address) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    return invoke_rpc<&WrappedMasterService::InterMasterRetainStreamSnapshots,
-                      bool>(*address, cluster, source_id, token, latest,
-                            fallback);
 }
 
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
@@ -235,9 +208,9 @@ InterMasterRpcClient::GetReplicaList(const std::string& master_id,
 }
 
 std::vector<tl::expected<GetReplicaListResponse, ErrorCode>>
-InterMasterRpcClient::BatchGetReplicaList(const std::string& master_id,
-                                          const std::vector<std::string>& keys,
-                                          const std::string& tenant_id) {
+InterMasterRpcClient::BatchGetReplicaList(
+    const std::string& master_id, const std::vector<std::string>& keys,
+    const std::string& tenant_id) {
     auto address = ResolveAddress(master_id);
     if (!address) {
         std::vector<tl::expected<GetReplicaListResponse, ErrorCode>> errs(
@@ -322,9 +295,10 @@ InterMasterRpcClient::ExportSlotBatch(const std::string& master_id,
 }
 
 tl::expected<std::vector<SlotMetadataExport>, ErrorCode>
-InterMasterRpcClient::ExportSlotBatchGated(
-    const std::string& master_id, uint16_t first_slot, uint16_t last_slot,
-    const std::string& requester_master_id) {
+InterMasterRpcClient::ExportSlotBatchGated(const std::string& master_id,
+                                            uint16_t first_slot,
+                                            uint16_t last_slot,
+                                            const std::string& requester_master_id) {
     auto address = ResolveAddress(master_id);
     if (!address) {
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
@@ -342,8 +316,7 @@ tl::expected<bool, ErrorCode> InterMasterRpcClient::AckSlotRangeImported(
         return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
     }
     return invoke_rpc<&WrappedMasterService::InterMasterAckSlotRangeImported,
-                      bool>(*address, first_slot, last_slot,
-                            importer_master_id);
+                      bool>(*address, first_slot, last_slot, importer_master_id);
 }
 
 void InterMasterRpcClient::EnqueueBroadcastFree(const std::string& tenant_id,
@@ -404,8 +377,7 @@ void InterMasterRpcClient::FreeLoop() {
         }
 
         for (const auto& member : members) {
-            if (member.master_id.empty() ||
-                member.master_id == self_master_id_) {
+            if (member.master_id.empty() || member.master_id == self_master_id_) {
                 continue;
             }
             auto result = FreeReplicas(member.master_id, task.tenant_id,
@@ -413,10 +385,10 @@ void InterMasterRpcClient::FreeLoop() {
             // Not-found (false) is the common case for non-owner peers.
             if (result.has_value() && result.value()) {
                 LOG(INFO) << "InterMasterRpc: freed remote replicas on "
-                          << member.master_id << " for key=" << task.key;
+                         << member.master_id << " for key=" << task.key;
             } else if (!result.has_value()) {
-                VLOG(1) << "InterMasterRpc: free failed on " << member.master_id
-                        << " for key=" << task.key
+                VLOG(1) << "InterMasterRpc: free failed on "
+                        << member.master_id << " for key=" << task.key
                         << " error=" << toString(result.error());
             }
         }
@@ -427,8 +399,8 @@ void InterMasterRpcClient::RefreshLoop() {
     while (running_.load()) {
         std::vector<MasterRegistration> masters;
         ViewVersionId version = 0;
-        ErrorCode rc =
-            EtcdViewStore::LoadAllMasters(cluster_namespace_, masters, version);
+        ErrorCode rc = EtcdViewStore::LoadAllMasters(cluster_namespace_,
+                                                    masters, version);
         if (rc == ErrorCode::OK) {
             // Snapshot the previous table to detect newly joined peers.
             std::unordered_map<std::string, std::string> previous;
@@ -452,12 +424,12 @@ void InterMasterRpcClient::RefreshLoop() {
             for (const auto& peer_id : joined) {
                 auto result = Handshake(peer_id);
                 if (result.has_value()) {
-                    LOG(INFO)
-                        << "InterMasterRpc handshake ok (new peer): peer="
-                        << result.value().master_id
-                        << " lease_id=" << result.value().lease_id
-                        << " owned_slots=" << result.value().owned_slot_count
-                        << " version=" << result.value().version;
+                    LOG(INFO) << "InterMasterRpc handshake ok (new peer): peer="
+                              << result.value().master_id
+                              << " lease_id=" << result.value().lease_id
+                              << " owned_slots="
+                              << result.value().owned_slot_count
+                              << " version=" << result.value().version;
                 } else {
                     LOG(WARNING)
                         << "InterMasterRpc handshake failed (new peer): peer="
@@ -480,7 +452,8 @@ tl::expected<ReturnType, ErrorCode> InterMasterRpcClient::invoke_rpc(
     const std::string& address, Args&&... args) {
     auto pool = pool_accessor_.GetOrCreateClientPool(address);
     auto rpc_result = async_simple::coro::syncAwait(
-        [&]() -> async_simple::coro::Lazy<tl::expected<ReturnType, ErrorCode>> {
+        [&]() -> async_simple::coro::Lazy<
+                   tl::expected<ReturnType, ErrorCode>> {
             auto ret = co_await pool->send_request(
                 [&](coro_io::client_reuse_hint,
                     coro_rpc::coro_rpc_client& client) {

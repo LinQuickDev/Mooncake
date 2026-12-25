@@ -64,13 +64,9 @@
 #include "ha/oplog/oplog_batch_standby_reader.h"
 #include "hot_standby_service.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_snapshot_provider.h"
-#include "ha/snapshot/batch_oplog/batch_oplog_snapshot_gc.h"
-#include "ha/snapshot/batch_oplog/batch_oplog_pruning_coordinator.h"
 #include "ha/snapshot/batch_oplog/batch_oplog_stream_compactor.h"
 #include "ha/snapshot/batch_oplog/metadata.h"
 #include "ha/snapshot/batch_oplog/snapshot_file_lock.h"
-#include "ha/snapshot/object/backends/local/local_file_snapshot_object_store.h"
-#include "ha/snapshot/object/peer_snapshot_object_store.h"
 #include "ha/snapshot/object/snapshot_object_store.h"
 #include "ha/snapshot/snapshot_maintenance_lease.h"
 #include "types.h"
@@ -103,13 +99,6 @@ uint64_t SaturatingMultiply(uint64_t lhs, uint64_t rhs) {
         return std::numeric_limits<uint64_t>::max();
     }
     return lhs * rhs;
-}
-
-std::string_view SnapshotPeerHost(const cvm::MasterRegistration& member) {
-    const auto colon = member.address.rfind(':');
-    return colon == std::string::npos
-               ? std::string_view{}
-               : std::string_view(member.address).substr(0, colon);
 }
 
 // Decides whether PutStart may proceed with the replicas that were
@@ -638,7 +627,6 @@ MasterService::MasterService(const MasterServiceConfig& config)
           config.restore_repair_durable_timeout_ms),
       enable_oplog_snapshot_(config.enable_oplog_snapshot),
       enable_oplog_pruning_(config.enable_oplog_pruning),
-      oplog_deployment_mode_(config.oplog_deployment_mode),
       snapshot_chunk_object_count_(config.snapshot_chunk_object_count),
       snapshot_interval_seconds_(config.snapshot_interval_seconds),
       snapshot_object_store_type_(config.snapshot_object_store_type),
@@ -5099,12 +5087,6 @@ void MasterService::StartStreamSnapshotCompactor() {
         !batch_oplog_kv_backend_ || snapshot_chunk_object_count_ == 0) {
         return;
     }
-    if (oplog_deployment_mode_ != "multi" &&
-        oplog_deployment_mode_ != "single") {
-        LOG(ERROR) << "Invalid OpLog deployment mode: "
-                   << oplog_deployment_mode_;
-        return;
-    }
     std::lock_guard<std::mutex> lock(stream_snapshot_compactor_mutex_);
     if (stream_snapshot_compactor_) {
         return;
@@ -5120,33 +5102,23 @@ void MasterService::StartStreamSnapshotCompactor() {
         gc_opts.enabled = enable_stream_snapshot_gc_;
         gc_opts.max_prefixes_per_round = stream_snapshot_gc_max_prefixes_;
         gc_opts.version_guard = stream_snapshot_guard_;
-        BatchOpLogStreamCompactorReplicationOptions replication_opts;
-        replication_opts.required = oplog_deployment_mode_ == "multi";
-        replication_opts.retain = [this](std::string_view token,
-                                         std::string_view latest,
-                                         std::string_view fallback) {
-            return ReplicateStreamSnapshotPair(
-                std::string(token), std::string(latest), std::string(fallback));
-        };
         BatchOpLogStreamCompactorPruningOptions pruning_opts;
         pruning_opts.enabled = enable_oplog_pruning_;
         auto compactor = std::make_unique<BatchOpLogStreamCompactor>(
             *batch_oplog_kv_backend_, *store, cluster_id_, master_id_,
             snapshot_interval_seconds_, snapshot_chunk_object_count_,
             BatchOpLogStreamCompactor::LeaseFactory{}, gc_opts,
-            BatchOpLogStreamCompactorResourceOptions{}, replication_opts,
-            pruning_opts);
+            BatchOpLogStreamCompactorResourceOptions{}, pruning_opts);
         compactor->Start();
         stream_snapshot_object_store_ = std::move(store);
         stream_snapshot_compactor_ = std::move(compactor);
         LOG(INFO) << "Started per-stream OpLog snapshot compactor: master_id="
                   << master_id_
                   << ", interval_sec=" << snapshot_interval_seconds_
-                  << ", deployment_mode=" << oplog_deployment_mode_
                   << ", pruning=" << enable_oplog_pruning_;
-        if (oplog_deployment_mode_ == "single" && enable_oplog_pruning_) {
-            LOG(WARNING) << "Single-host OpLog pruning is enabled: host or "
-                            "disk loss makes pruned metadata unrecoverable";
+        if (enable_oplog_pruning_) {
+            LOG(WARNING) << "Local per-stream OpLog pruning is enabled: host "
+                            "or disk loss makes pruned metadata unrecoverable";
         }
     } catch (const std::exception& e) {
         LOG(WARNING) << "Failed to start stream snapshot compactor: "
@@ -5170,186 +5142,6 @@ void MasterService::StopStreamSnapshotCompactor() {
         compactor.reset();
     }
     store.reset();
-}
-
-tl::expected<SnapshotObjectSlice, ErrorCode> MasterService::ReadStreamSnapshot(
-    const std::string& cluster, const std::string& source_id,
-    const std::string& key, uint64_t offset, uint64_t length) {
-    const std::string root =
-        ha::BuildBatchOpLogSnapshotRoot(cluster, source_id);
-    const std::string prefix = root + "/batch-oplog/";
-    if (cluster != cluster_id_ || source_id.empty() || root.empty() ||
-        length > kSnapshotPeerReadBytes || !key.starts_with(prefix)) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    std::shared_ptr<SnapshotObjectStore> store;
-    {
-        std::lock_guard<std::mutex> lock(stream_snapshot_compactor_mutex_);
-        store = stream_snapshot_object_store_
-                    ? stream_snapshot_object_store_
-                    : snapshot_object_store_for_testing_;
-        if (!store && (snapshot_object_store_type_ == "local" ||
-                       snapshot_object_store_type_ == "LOCAL")) {
-            store = std::make_shared<LocalFileSnapshotObjectStore>();
-            stream_snapshot_object_store_ = store;
-        }
-    }
-    auto* local = dynamic_cast<LocalFileSnapshotObjectStore*>(store.get());
-    if (!local) return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
-    auto read = local->ReadSlice(key, offset, length);
-    if (!read) {
-        return tl::make_unexpected(local->IsNotFoundError(read.error())
-                                       ? ErrorCode::OBJECT_NOT_FOUND
-                                       : ErrorCode::INTERNAL_ERROR);
-    }
-    return std::move(*read);
-}
-
-tl::expected<bool, ErrorCode> MasterService::RetainStreamSnapshots(
-    const std::string& cluster, const std::string& source_id,
-    const std::string& token, const std::string& latest,
-    const std::string& fallback) {
-#ifndef STORE_USE_ETCD
-    (void)cluster;
-    (void)source_id;
-    (void)token;
-    (void)latest;
-    (void)fallback;
-    return tl::make_unexpected(ErrorCode::NOT_SUPPORTED);
-#else
-    if (cluster != cluster_id_ || source_id.empty() || token.empty() ||
-        source_id == master_id_ || latest.empty()) {
-        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
-    }
-    std::shared_ptr<SnapshotObjectStore> store;
-    {
-        std::lock_guard<std::mutex> lock(stream_snapshot_compactor_mutex_);
-        store = stream_snapshot_object_store_
-                    ? stream_snapshot_object_store_
-                    : snapshot_object_store_for_testing_;
-        if (!store && (snapshot_object_store_type_ == "local" ||
-                       snapshot_object_store_type_ == "LOCAL")) {
-            store = std::make_shared<LocalFileSnapshotObjectStore>();
-            stream_snapshot_object_store_ = store;
-        }
-    }
-    if (!store) return tl::make_unexpected(ErrorCode::OBJECT_NOT_FOUND);
-
-    const std::string root =
-        ha::BuildBatchOpLogSnapshotRoot(cluster, source_id);
-    const std::string lock =
-        ha::BuildBatchOpLogSnapshotMaintenanceKey(cluster, source_id);
-    EtcdHaKvBackend backend;
-    const auto lease_held = [&] {
-        std::string current;
-        return backend.Get(lock, current) == ErrorCode::OK && current == token;
-    };
-    const auto current_pointer = [&](const std::string& key,
-                                     const std::string& expected) {
-        std::string current;
-        const auto error = backend.Get(key, current);
-        return expected.empty() ? error == ErrorCode::ETCD_KEY_NOT_EXIST
-                                : error == ErrorCode::OK && current == expected;
-    };
-    if (!lease_held() ||
-        !current_pointer(
-            ha::BuildBatchOpLogSnapshotLatestKey(cluster, source_id), latest) ||
-        !current_pointer(
-            ha::BuildBatchOpLogSnapshotFallbackKey(cluster, source_id),
-            fallback)) {
-        return tl::make_unexpected(ErrorCode::ETCD_TRANSACTION_FAIL);
-    }
-
-    cvm::InterMasterRpcClient rpc;
-    std::vector<cvm::MasterRegistration> members;
-    ViewVersionId revision = 0;
-    const auto error =
-        cvm::EtcdViewStore::LoadAllMasters(cluster, members, revision);
-    if (error != ErrorCode::OK) return tl::make_unexpected(error);
-    rpc.UpdateMembers(members);
-    if (!rpc.ResolveAddress(source_id)) {
-        return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
-    }
-    PeerSnapshotObjectStore peer(rpc, source_id, cluster, source_id);
-    const auto cancelled = [&] { return !lease_held(); };
-    const auto retain = [&](const std::string& pointer) {
-        return pointer.empty() ||
-               RetainBatchOpLogSnapshot(*store, *store, root, pointer,
-                                        cancelled) ||
-               RetainBatchOpLogSnapshot(peer, *store, root, pointer, cancelled);
-    };
-    if (!retain(latest) || !retain(fallback) || cancelled()) {
-        return tl::make_unexpected(ErrorCode::INCOMPLETE_OPLOG_CATCH_UP);
-    }
-    auto retention_lease = SnapshotMaintenanceLease::MakeForRetention(
-        cluster, token, 1, source_id);
-    PerStreamSnapshotGcOptions gc_options;
-    gc_options.version_guard = std::make_shared<SnapshotVersionGuard>();
-    BatchOpLogSnapshotGc gc(backend, *store, cluster, root, source_id);
-    size_t deleted = 0;
-    const auto gc_error =
-        gc.RunPerStream(*retention_lease, gc_options, deleted, cancelled);
-    if (gc_error != ErrorCode::OK) {
-        LOG(WARNING) << "Remote snapshot replica GC deferred: source="
-                     << source_id << ", err=" << toString(gc_error);
-    }
-    return true;
-#endif
-}
-
-bool MasterService::ReplicateStreamSnapshotPair(const std::string& token,
-                                                const std::string& latest,
-                                                const std::string& fallback) {
-#ifndef STORE_USE_ETCD
-    (void)token;
-    (void)latest;
-    (void)fallback;
-    return false;
-#else
-    // The serving RPC client can be started or torn down while the compactor
-    // is running. Resolve the current registrations for this retention round.
-    std::vector<cvm::MasterRegistration> members;
-    ViewVersionId revision = 0;
-    if (cvm::EtcdViewStore::LoadAllMasters(cluster_id_, members, revision) !=
-        ErrorCode::OK) {
-        return false;
-    }
-    cvm::InterMasterRpcClient rpc;
-    rpc.UpdateMembers(members);
-    const auto self =
-        std::find_if(members.begin(), members.end(),
-                     [&](const auto& m) { return m.master_id == master_id_; });
-    if (self == members.end()) return false;
-    const std::string self_host(SnapshotPeerHost(*self));
-    if (self_host.empty()) return false;
-    std::sort(members.begin(), members.end(), [](const auto& a, const auto& b) {
-        return a.master_id < b.master_id;
-    });
-    size_t eligible = 0;
-    size_t replicated = 0;
-    for (const auto& member : members) {
-        const auto host = SnapshotPeerHost(member);
-        if (member.master_id.empty() || host.empty()) return false;
-        if (member.master_id == master_id_ || host == self_host) {
-            continue;
-        }
-        ++eligible;
-        const auto retained = rpc.RetainStreamSnapshots(
-            member.master_id, cluster_id_, master_id_, token, latest, fallback);
-        if (retained && *retained) {
-            ++replicated;
-            LOG(INFO) << "Replicated stream snapshots: source=" << master_id_
-                      << ", peer=" << member.master_id;
-            continue;
-        }
-        LOG(WARNING) << "Stream snapshot replication failed: source="
-                     << master_id_ << ", peer=" << member.master_id;
-        if (!retained) {
-            LOG(WARNING) << "Replication error: " << toString(retained.error());
-        }
-    }
-    return eligible != 0 && replicated == eligible;
-#endif
 }
 
 TieredStorageUsageSnapshot MasterService::GetStorageUsageSnapshot() const {

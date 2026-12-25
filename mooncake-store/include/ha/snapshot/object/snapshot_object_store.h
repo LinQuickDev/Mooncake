@@ -5,7 +5,6 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
-#include <utility>
 #include <vector>
 
 #include <ylt/util/tl/expected.hpp>
@@ -22,9 +21,6 @@ struct SnapshotObjectInspection {
     uint64_t stored_size{0};
     std::optional<uint32_t> crc32c;
 };
-
-using SnapshotObjectSlice = std::pair<uint64_t, std::vector<uint8_t>>;
-inline constexpr uint64_t kSnapshotPeerReadBytes = 1024 * 1024;
 
 // Convert string to SnapshotObjectStoreType
 inline SnapshotObjectStoreType ParseSnapshotObjectStoreType(

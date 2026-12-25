@@ -19,10 +19,6 @@ inline std::optional<std::string> ValidateBatchOpLogSnapshotConfig(
         config.snapshot_object_store_type != "LOCAL") {
         return "enable_oplog_pruning requires snapshot_object_store_type=local";
     }
-    if (config.oplog_deployment_mode != "multi" &&
-        config.oplog_deployment_mode != "single") {
-        return "oplog_deployment_mode must be 'multi' or 'single'";
-    }
     if (!config.enable_oplog_snapshot) {
         return std::nullopt;
     }

@@ -19,34 +19,25 @@ namespace mooncake {
 namespace {
 
 bool InspectArtifact(SnapshotObjectStore& store, const std::string& key,
-                     uint64_t size, uint32_t crc, bool require_checksum = false,
-                     SnapshotObjectStore* retained = nullptr) {
+                     uint64_t size, uint32_t crc,
+                     bool require_checksum = false) {
     const auto inspection = store.InspectObject(key);
     if (size == 0 || !inspection || inspection->stored_size != size)
         return false;
     if (inspection->crc32c && *inspection->crc32c != crc) return false;
     // Local inspection reports only file size. A same-size corruption must
     // block floor advancement even when the separate GC sweep was skipped.
-    if (!retained &&
-        (inspection->crc32c || (!require_checksum && !store.LocalBasePath())))
+    if (inspection->crc32c || (!require_checksum && !store.LocalBasePath()))
         return true;
     std::vector<uint8_t> bytes;
-    const auto verify = [&] {
-        return bytes.size() == size &&
-               Crc32cValue(bytes.data(), bytes.size()) == crc;
-    };
-    if (!store.DownloadBuffer(key, bytes) || !verify()) return false;
-    if (!retained || retained == &store) return true;
-    if (!retained->UploadBuffer(key, bytes)) return false;
-    bytes.clear();
-    return retained->DownloadBuffer(key, bytes) && verify();
+    return store.DownloadBuffer(key, bytes) && bytes.size() == size &&
+           Crc32cValue(bytes.data(), bytes.size()) == crc;
 }
 
 bool ValidateSnapshot(SnapshotObjectStore& store, const std::string& root,
                       const std::string& pointer,
                       const ha::BatchOpLogSnapshotDescriptor& descriptor,
-                      const std::function<bool()>& cancelled,
-                      SnapshotObjectStore* retained = nullptr) {
+                      const std::function<bool()>& cancelled) {
     if (cancelled() ||
         descriptor.manifest_key != ha::BuildBatchOpLogSnapshotManifestKey(
                                        root, descriptor.snapshot_id))
@@ -72,7 +63,7 @@ bool ValidateSnapshot(SnapshotObjectStore& store, const std::string& root,
                                       root, descriptor.snapshot_id) ||
         !InspectArtifact(store, manifest->segments.key,
                          manifest->segments.stored_size,
-                         manifest->segments.crc32c, false, retained))
+                         manifest->segments.crc32c, false))
         return false;
     for (size_t i = 0; i < manifest->object_chunks.size(); ++i) {
         if (cancelled()) return false;
@@ -81,7 +72,7 @@ bool ValidateSnapshot(SnapshotObjectStore& store, const std::string& root,
             chunk.key != ha::BuildBatchOpLogSnapshotObjectChunkKey(
                              root, descriptor.snapshot_id, i) ||
             !InspectArtifact(store, chunk.key, chunk.stored_size, chunk.crc32c,
-                             false, retained))
+                             false))
             return false;
     }
     if (manifest->object_storage) {
@@ -89,7 +80,7 @@ bool ValidateSnapshot(SnapshotObjectStore& store, const std::string& root,
         if (objects.key != ha::BuildBatchOpLogSnapshotObjectStorageKey(
                                root, descriptor.snapshot_id) ||
             !InspectArtifact(store, objects.key, objects.stored_size,
-                             objects.crc32c, true, retained))
+                             objects.crc32c, true))
             return false;
     }
     if (manifest->weight_metadata) {
@@ -97,7 +88,7 @@ bool ValidateSnapshot(SnapshotObjectStore& store, const std::string& root,
         if (weights.key != ha::BuildBatchOpLogSnapshotWeightMetadataKey(
                                root, descriptor.snapshot_id) ||
             !InspectArtifact(store, weights.key, weights.stored_size,
-                             weights.crc32c, false, retained))
+                             weights.crc32c, false))
             return false;
     }
     if (manifest->vsegment_partitions) {
@@ -105,31 +96,13 @@ bool ValidateSnapshot(SnapshotObjectStore& store, const std::string& root,
         if (vsegments.key != ha::BuildBatchOpLogSnapshotVSegmentPartitionsKey(
                                  root, descriptor.snapshot_id) ||
             !InspectArtifact(store, vsegments.key, vsegments.stored_size,
-                             vsegments.crc32c, false, retained))
+                             vsegments.crc32c, false))
             return false;
     }
-    if (cancelled()) return false;
-    if (!retained || retained == &store) return true;
-    std::string read_back;
-    return retained->UploadString(descriptor.manifest_key, bytes) &&
-           retained->DownloadString(descriptor.manifest_key, read_back) &&
-           read_back == bytes && !cancelled() &&
-           retained->UploadString(descriptor_key, pointer) &&
-           retained->DownloadString(descriptor_key, read_back) &&
-           read_back == pointer;
+    return !cancelled();
 }
 
 }  // namespace
-
-bool RetainBatchOpLogSnapshot(SnapshotObjectStore& source,
-                              SnapshotObjectStore& local,
-                              const std::string& root,
-                              const std::string& pointer,
-                              const std::function<bool()>& cancelled) {
-    const auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(pointer);
-    return descriptor && ValidateSnapshot(source, root, pointer, *descriptor,
-                                          cancelled, &local);
-}
 
 BatchOpLogPruningCoordinator::BatchOpLogPruningCoordinator(
     HaKvBackend& backend, SnapshotObjectStore& object_store,

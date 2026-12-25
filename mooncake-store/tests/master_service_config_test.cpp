@@ -172,12 +172,10 @@ TEST(MasterServiceConfigTest, OplogSnapshotDefaultsAndOverridesPropagate) {
     MasterConfig master_config{};
     EXPECT_FALSE(master_config.enable_oplog_snapshot);
     EXPECT_FALSE(master_config.enable_oplog_pruning);
-    EXPECT_EQ("multi", master_config.oplog_deployment_mode);
     EXPECT_EQ(1000000u, master_config.snapshot_chunk_object_count);
 
     master_config.enable_oplog_snapshot = true;
     master_config.enable_oplog_pruning = true;
-    master_config.oplog_deployment_mode = "single";
     master_config.snapshot_chunk_object_count = 17;
     MasterServiceSupervisorConfig supervisor_config(master_config);
     WrappedMasterServiceConfig wrapped_config(supervisor_config, 1);
@@ -185,17 +183,10 @@ TEST(MasterServiceConfigTest, OplogSnapshotDefaultsAndOverridesPropagate) {
 
     EXPECT_TRUE(service_config.enable_oplog_snapshot);
     EXPECT_TRUE(service_config.enable_oplog_pruning);
-    EXPECT_EQ("single", service_config.oplog_deployment_mode);
     EXPECT_EQ(17u, service_config.snapshot_chunk_object_count);
-    EXPECT_EQ(
-        "single",
-        WrappedMasterServiceConfig(master_config, 1).oplog_deployment_mode);
-    const auto built = MasterServiceConfig::builder()
-                           .set_enable_oplog_pruning(true)
-                           .set_oplog_deployment_mode("single")
-                           .build();
+    const auto built =
+        MasterServiceConfig::builder().set_enable_oplog_pruning(true).build();
     EXPECT_TRUE(built.enable_oplog_pruning);
-    EXPECT_EQ("single", built.oplog_deployment_mode);
 }
 
 TEST(MasterServiceConfigTest,
@@ -239,15 +230,11 @@ TEST(MasterServiceConfigTest, ValidatesOplogSnapshotConfiguration) {
     EXPECT_TRUE(ValidateBatchOpLogSnapshotConfig(config).has_value());
 
     config.snapshot_object_store_type = "local";
-    config.oplog_deployment_mode = "invalid";
-    EXPECT_TRUE(ValidateBatchOpLogSnapshotConfig(config).has_value());
-    config.oplog_deployment_mode = "multi";
     config.enable_oplog_pruning = true;
     EXPECT_FALSE(ValidateBatchOpLogSnapshotConfig(config).has_value());
     config.snapshot_object_store_type = "s3";
     EXPECT_TRUE(ValidateBatchOpLogSnapshotConfig(config).has_value());
     config.snapshot_object_store_type = "local";
-    config.oplog_deployment_mode = "single";
     EXPECT_FALSE(ValidateBatchOpLogSnapshotConfig(config).has_value());
     config.enable_oplog_snapshot = false;
     EXPECT_TRUE(ValidateBatchOpLogSnapshotConfig(config).has_value());

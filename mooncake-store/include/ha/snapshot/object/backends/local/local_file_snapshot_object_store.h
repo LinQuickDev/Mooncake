@@ -50,9 +50,6 @@ class LocalFileSnapshotObjectStore final : public SnapshotObjectStore {
 
     bool IsNotFoundError(const std::string& error) const override;
 
-    tl::expected<SnapshotObjectSlice, std::string> ReadSlice(
-        const std::string& key, uint64_t offset, uint64_t length) const;
-
     std::string GetConnectionInfo() const override;
 
     std::optional<std::string> LocalBasePath() const override {

@@ -917,93 +917,7 @@ class StreamCompactorTest : public ::testing::Test {
 
 }  // namespace
 
-TEST_F(StreamCompactorTest, RemoteRetentionGatesOldSnapshotGc) {
-    BatchOpLogStreamCompactorGcOptions gc;
-    gc.enabled = true;
-    BatchOpLogStreamCompactorReplicationOptions replication;
-    replication.required = true;
-    size_t calls = 0;
-    std::vector<std::string> fallbacks;
-    replication.retain = [&](std::string_view, std::string_view,
-                             std::string_view fallback) {
-        ++calls;
-        fallbacks.emplace_back(fallback);
-        return calls >= 3;
-    };
-    // GC requires the local base path for its cross-process lock.
-    BatchOpLogStreamCompactor compactor(
-        backend_, *store_, kCluster, kSourceA,
-        /*snapshot_interval_seconds=*/60, /*chunk_object_count=*/2,
-        LeaseFactoryFor(kSourceA, 100), gc, {}, replication);
-    const std::string first_manifest = ha::BuildBatchOpLogSnapshotManifestKey(
-        ha::BuildBatchOpLogSnapshotRoot(kCluster, kSourceA), "1-101");
-    std::string contents;
-
-    AppendBatch(kSourceA, {MakeRemoveEntry("key-1")});
-    EXPECT_EQ(ErrorCode::OK, compactor.RunOnce());
-    EXPECT_TRUE(fault_store_->DownloadString(first_manifest, contents));
-    EXPECT_TRUE(fallbacks.back().empty());
-
-    EXPECT_EQ(ErrorCode::OK, compactor.RunOnce());
-    EXPECT_EQ(2u, calls);
-    EXPECT_TRUE(fault_store_->DownloadString(first_manifest, contents));
-
-    AppendBatch(kSourceA, {MakeRemoveEntry("key-2")});
-    EXPECT_EQ(ErrorCode::OK, compactor.RunOnce());
-    EXPECT_TRUE(fault_store_->DownloadString(first_manifest, contents));
-    ASSERT_TRUE(ha::DecodeBatchOpLogSnapshotDescriptor(fallbacks.back()));
-
-    AppendBatch(kSourceA, {MakeRemoveEntry("key-3")});
-    EXPECT_EQ(ErrorCode::OK, compactor.RunOnce());
-    EXPECT_FALSE(fault_store_->DownloadString(first_manifest, contents));
-    std::string fallback;
-    ASSERT_EQ(
-        ErrorCode::OK,
-        backend_.Get(ha::BuildBatchOpLogSnapshotFallbackKey(kCluster, kSourceA),
-                     fallback));
-    const auto fallback_descriptor =
-        ha::DecodeBatchOpLogSnapshotDescriptor(fallback);
-    ASSERT_TRUE(fallback_descriptor);
-    EXPECT_EQ(2u, fallback_descriptor->last_included_batch_id);
-}
-
-TEST_F(StreamCompactorTest, PruningWaitsForRemoteRetentionAndRetriesWhileIdle) {
-    BatchOpLogStreamCompactorReplicationOptions replication;
-    replication.required = true;
-    bool retain = false;
-    replication.retain = [&](std::string_view, std::string_view,
-                             std::string_view) { return retain; };
-    BatchOpLogStreamCompactorPruningOptions pruning;
-    pruning.enabled = true;
-    pruning.max_batches_per_round = 1;
-    pruning.round_interval = std::chrono::milliseconds(0);
-    BatchOpLogStreamCompactor compactor(
-        backend_, *fault_store_, kCluster, kSourceA,
-        /*snapshot_interval_seconds=*/60, /*chunk_object_count=*/2,
-        LeaseFactoryFor(kSourceA, 100), {}, {}, replication, pruning);
-
-    AppendBatch(kSourceA, {MakeRemoveEntry("key-1")});
-    EXPECT_EQ(ErrorCode::OK, compactor.RunOnce());
-    AppendBatch(kSourceA, {MakeRemoveEntry("key-2")});
-    EXPECT_EQ(ErrorCode::OK, compactor.RunOnce());
-    EXPECT_EQ(2u, backend_.BatchCount(kSourceA));
-    std::string floor;
-    EXPECT_EQ(ErrorCode::ETCD_KEY_NOT_EXIST,
-              backend_.Get(ha::BuildBatchOpLogSnapshotCompactionFloorKey(
-                               kCluster, kSourceA),
-                           floor));
-
-    retain = true;
-    EXPECT_EQ(ErrorCode::OK, compactor.RunOnce());
-    EXPECT_EQ(1u, backend_.BatchCount(kSourceA));
-    ASSERT_EQ(ErrorCode::OK,
-              backend_.Get(ha::BuildBatchOpLogSnapshotCompactionFloorKey(
-                               kCluster, kSourceA),
-                           floor));
-    EXPECT_EQ("1", floor);
-}
-
-TEST_F(StreamCompactorTest, SingleHostPruningStartsWithTwoSnapshots) {
+TEST_F(StreamCompactorTest, LocalPruningStartsWithTwoSnapshots) {
     BatchOpLogStreamCompactorPruningOptions pruning;
     pruning.enabled = true;
     pruning.max_batches_per_round = 1;
@@ -1011,7 +925,7 @@ TEST_F(StreamCompactorTest, SingleHostPruningStartsWithTwoSnapshots) {
     BatchOpLogStreamCompactor compactor(
         backend_, *store_, kCluster, kSourceA,
         /*snapshot_interval_seconds=*/60, /*chunk_object_count=*/2,
-        LeaseFactoryFor(kSourceA, 100), {}, {}, {}, pruning);
+        LeaseFactoryFor(kSourceA, 100), {}, {}, pruning);
 
     AppendBatch(kSourceA, {MakeRemoveEntry("key-1")});
     EXPECT_EQ(ErrorCode::OK, compactor.RunOnce());
@@ -1039,76 +953,28 @@ TEST_F(StreamCompactorTest, SingleHostPruningStartsWithTwoSnapshots) {
     EXPECT_TRUE(has_manifest("3-103"));
 }
 
-TEST_F(StreamCompactorTest, RetainedReplicaRestoresAfterSourceLoss) {
-    const std::string root =
-        ha::BuildBatchOpLogSnapshotRoot(kCluster, kSourceA);
-    LocalFileSnapshotObjectStore replica(root_ + "/replica");
-    BatchOpLogStreamCompactorReplicationOptions replication;
-    replication.required = true;
-    replication.retain = [&](std::string_view, std::string_view latest,
-                             std::string_view fallback) {
-        const auto copy = [&](std::string_view pointer) {
-            return RetainBatchOpLogSnapshot(*store_, replica, root,
-                                            std::string(pointer),
-                                            [] { return false; });
-        };
-        return copy(latest) && (fallback.empty() || copy(fallback));
-    };
+TEST_F(StreamCompactorTest,
+       IdleRunSkipsRepeatedSnapshotValidationAfterPruning) {
     BatchOpLogStreamCompactorPruningOptions pruning;
     pruning.enabled = true;
     pruning.round_interval = std::chrono::milliseconds(0);
     BatchOpLogStreamCompactor compactor(
         backend_, *fault_store_, kCluster, kSourceA,
         /*snapshot_interval_seconds=*/60, /*chunk_object_count=*/2,
-        LeaseFactoryFor(kSourceA, 100), {}, {}, replication, pruning);
+        LeaseFactoryFor(kSourceA, 100), {}, {}, pruning);
+
     AppendBatch(kSourceA, {MakePutEntry("key-1", 1024, 11, "seg-1")});
     ASSERT_EQ(ErrorCode::OK, compactor.RunOnce());
     AppendBatch(kSourceA, {MakePutEntry("key-2", 2048, 12, "seg-1")});
     ASSERT_EQ(ErrorCode::OK, compactor.RunOnce());
-    std::string ignored;
-    ASSERT_EQ(
-        ErrorCode::ETCD_KEY_NOT_EXIST,
-        backend_.Get(BuildBatchRecordKey(kCluster, 1, kSourceA), ignored));
-    ASSERT_TRUE(store_->DeleteObjectsWithPrefix(root));
+    ASSERT_EQ(1u, backend_.BatchCount(kSourceA));
 
-    BatchOpLogSnapshotProvider provider(kCluster, backend_, replica, root,
-                                        kSourceA);
-    StandbyMetadataStore metadata;
-    StandbySegmentRegistry registry;
-    auto restored = provider.RestoreBaseline(metadata, registry);
-    ASSERT_TRUE(restored) << toString(restored.error());
-    EXPECT_TRUE(restored->from_snapshot);
-    EXPECT_EQ(2u, restored->last_applied_batch_id);
-    EXPECT_EQ(2u, metadata.GetKeyCount());
-    const auto first = metadata.GetMetadata("key-1");
-    const auto second = metadata.GetMetadata("key-2");
-    ASSERT_TRUE(first);
-    ASSERT_TRUE(second);
-    EXPECT_EQ(1024u, first->size);
-    EXPECT_EQ(2048u, second->size);
-
-    // With the source and batch 1 gone, only the retained fallback plus
-    // batch 2 can reconstruct both objects if the latest manifest is lost.
-    std::string latest;
-    ASSERT_EQ(ErrorCode::OK, backend_.Get(ha::BuildBatchOpLogSnapshotLatestKey(
-                                              kCluster, kSourceA),
-                                          latest));
-    const auto descriptor = ha::DecodeBatchOpLogSnapshotDescriptor(latest);
-    ASSERT_TRUE(descriptor);
-    ASSERT_TRUE(replica.UploadString(descriptor->manifest_key, "corrupted"));
-    StandbyMetadataStore replayed;
-    StandbySegmentRegistry replayed_registry;
-    const auto recovered =
-        provider.RestoreBaseline(replayed, replayed_registry);
-    ASSERT_TRUE(recovered) << toString(recovered.error());
-    EXPECT_TRUE(recovered->from_snapshot);
-    EXPECT_EQ(2u, recovered->last_applied_batch_id);
-    const auto baseline = replayed.GetMetadata("key-1");
-    const auto suffix = replayed.GetMetadata("key-2");
-    ASSERT_TRUE(baseline);
-    ASSERT_TRUE(suffix);
-    EXPECT_EQ(1024u, baseline->size);
-    EXPECT_EQ(2048u, suffix->size);
+    const size_t inspects_after_prune = fault_store_->inspect_calls();
+    const size_t chunks_after_prune = fault_store_->chunk_download_attempts();
+    ASSERT_EQ(ErrorCode::OK, compactor.RunOnce());
+    ASSERT_EQ(ErrorCode::OK, compactor.RunOnce());
+    EXPECT_EQ(inspects_after_prune, fault_store_->inspect_calls());
+    EXPECT_EQ(chunks_after_prune, fault_store_->chunk_download_attempts());
 }
 
 #ifdef STORE_USE_ETCD
@@ -1141,7 +1007,7 @@ TEST_F(StreamCompactorTest, RealEtcdContinuousWritesStayBoundedAndRecover) {
     BatchOpLogStreamCompactor compactor(backend, *fault_store_, cluster, source,
                                         /*snapshot_interval_seconds=*/60,
                                         /*chunk_object_count=*/2, {}, {}, {},
-                                        {}, pruning);
+                                        pruning);
     constexpr uint64_t kBatches = 60;
     for (uint64_t id = 1; id <= kBatches; ++id) {
         auto entry = MakeRemoveEntry("key");
@@ -1214,11 +1080,11 @@ TEST_F(StreamCompactorTest, PruningOneStreamDoesNotTouchAnother) {
     BatchOpLogStreamCompactor compactor_a(
         backend_, *fault_store_, kCluster, kSourceA,
         /*snapshot_interval_seconds=*/60, /*chunk_object_count=*/2,
-        LeaseFactoryFor(kSourceA, 100), {}, {}, {}, pruning);
+        LeaseFactoryFor(kSourceA, 100), {}, {}, pruning);
     BatchOpLogStreamCompactor compactor_b(
         backend_, *fault_store_, kCluster, kSourceB,
         /*snapshot_interval_seconds=*/60, /*chunk_object_count=*/2,
-        LeaseFactoryFor(kSourceB, 300), {}, {}, {}, pruning);
+        LeaseFactoryFor(kSourceB, 300), {}, {}, pruning);
 
     AppendBatch(kSourceA, {MakeRemoveEntry("a-1")});
     ASSERT_EQ(ErrorCode::OK, compactor_a.RunOnce());

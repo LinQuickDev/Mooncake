@@ -276,29 +276,6 @@ TEST_F(PruningTest, BoundedRoundsAdvanceFloorAndDeleteRangeIndependently) {
     EXPECT_EQ(2u, backend.delete_count);
 }
 
-TEST_F(PruningTest, RetainedCopyPublishesDescriptorAfterArtifactValidation) {
-    RecordingObjectStore peer;
-    const auto corrupt_chunk =
-        ha::BuildBatchOpLogSnapshotObjectChunkKey("snapshots", "20-101", 0);
-    const auto descriptor =
-        ha::BuildBatchOpLogSnapshotDescriptorKey("snapshots", "20-101");
-    const auto valid = store.objects.at(corrupt_chunk);
-    store.objects[corrupt_chunk] = {'x'};
-    auto active = [] { return false; };
-    EXPECT_FALSE(
-        RetainBatchOpLogSnapshot(store, peer, "snapshots", latest, active));
-    EXPECT_FALSE(peer.objects.contains(descriptor));
-    store.objects[corrupt_chunk] = valid;
-    ASSERT_TRUE(
-        RetainBatchOpLogSnapshot(store, peer, "snapshots", latest, active));
-    ASSERT_TRUE(peer.objects.contains(corrupt_chunk));
-    ASSERT_TRUE(peer.objects.contains(descriptor));
-    EXPECT_EQ(peer.objects.at(corrupt_chunk), valid);
-    EXPECT_EQ(peer.objects.at(descriptor), store.objects.at(descriptor));
-    EXPECT_TRUE(
-        RetainBatchOpLogSnapshot(peer, peer, "snapshots", latest, active));
-}
-
 TEST_F(PruningTest, MissingWeightArtifactDoesNotAdvanceFloorOrDeleteLog) {
     latest = AddSnapshot(store, 20, 101, true);
     fallback = AddSnapshot(store, 10, 101, true);

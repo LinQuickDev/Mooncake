@@ -2537,23 +2537,6 @@ WrappedMasterService::InterMasterHandshake() {
         [] {}, [] {});
 }
 
-tl::expected<SnapshotObjectSlice, ErrorCode>
-WrappedMasterService::InterMasterReadStreamSnapshot(
-    const std::string& cluster, const std::string& source_id,
-    const std::string& key, uint64_t offset, uint64_t length) {
-    return master_service_.ReadStreamSnapshot(cluster, source_id, key, offset,
-                                              length);
-}
-
-tl::expected<bool, ErrorCode>
-WrappedMasterService::InterMasterRetainStreamSnapshots(
-    const std::string& cluster, const std::string& source_id,
-    const std::string& token, const std::string& latest,
-    const std::string& fallback) {
-    return master_service_.RetainStreamSnapshots(cluster, source_id, token,
-                                                 latest, fallback);
-}
-
 tl::expected<std::vector<Replica::Descriptor>, ErrorCode>
 WrappedMasterService::InterMasterAllocateReplicas(
     const std::string& tenant_id, const std::string& key, uint64_t slice_length,
@@ -2781,8 +2764,6 @@ void RegisterRpcService(coro_rpc::coro_rpc_server& server,
         &WrappedMasterService::InterMasterFreeReplicas,
         &WrappedMasterService::InterMasterGetReplicaList,
         &WrappedMasterService::InterMasterHandshake,
-        &WrappedMasterService::InterMasterReadStreamSnapshot,
-        &WrappedMasterService::InterMasterRetainStreamSnapshots,
         &WrappedMasterService::InterMasterPutStart,
         &WrappedMasterService::InterMasterUpsertStart,
         &WrappedMasterService::RemoveObjectHeartbeat,

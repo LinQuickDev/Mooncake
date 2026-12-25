@@ -12,12 +12,6 @@ class HaKvBackend;
 class SnapshotObjectStore;
 class SnapshotMaintenanceLease;
 
-bool RetainBatchOpLogSnapshot(SnapshotObjectStore& source,
-                              SnapshotObjectStore& local,
-                              const std::string& root,
-                              const std::string& pointer,
-                              const std::function<bool()>& cancelled);
-
 // Runs only after snapshot publication, under the same maintenance lease.
 // The reader-visible floor always precedes batch deletion. Errors retain data
 // and must not change the outcome of the already successful publication.

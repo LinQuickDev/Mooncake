@@ -219,16 +219,6 @@ class MasterService {
     // streams with enable_oplog_snapshot=true.
     void StartStreamSnapshotCompactor();
     void StopStreamSnapshotCompactor();
-    tl::expected<SnapshotObjectSlice, ErrorCode> ReadStreamSnapshot(
-        const std::string& cluster, const std::string& source_id,
-        const std::string& key, uint64_t offset, uint64_t length);
-    tl::expected<bool, ErrorCode> RetainStreamSnapshots(
-        const std::string& cluster, const std::string& source_id,
-        const std::string& token, const std::string& latest,
-        const std::string& fallback);
-    bool ReplicateStreamSnapshotPair(const std::string& token,
-                                     const std::string& latest,
-                                     const std::string& fallback);
     // CVM slot ownership publishing. The CvmController now lives in the HA
     // supervisor so membership keeps running even while this node is a
     // standby; the supervisor injects the lease id it granted and drives the
@@ -2549,7 +2539,6 @@ class MasterService {
     const uint64_t restore_repair_durable_timeout_ms_;
     const bool enable_oplog_snapshot_;
     const bool enable_oplog_pruning_;
-    const std::string oplog_deployment_mode_;
     const size_t snapshot_chunk_object_count_;
     const uint64_t snapshot_interval_seconds_;
     const std::string snapshot_object_store_type_;
