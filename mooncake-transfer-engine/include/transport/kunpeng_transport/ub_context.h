@@ -174,7 +174,8 @@ class UbContext {
     virtual int deconstruct() = 0;
 
    public:
-    virtual int registerMemoryRegion(uint64_t va, size_t length) = 0;
+    virtual int registerMemoryRegion(uint64_t va, size_t length,
+                                     bool remote_accessible) = 0;
 
     virtual int unregisterMemoryRegion(uint64_t va) = 0;
 

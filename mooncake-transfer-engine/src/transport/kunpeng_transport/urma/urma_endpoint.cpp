@@ -302,7 +302,8 @@ void* UrmaContext::localSegWithIndex(unsigned value) {
     return local_tseg_list_[value];
 }
 
-int UrmaContext::registerMemoryRegion(uint64_t va, size_t length) {
+int UrmaContext::registerMemoryRegion(uint64_t va, size_t length,
+                                      bool remote_accessible) {
     if (globalConfig().max_seg_size > 0 &&
         length > (size_t)globalConfig().max_seg_size) {
         // #3503: registerLocalMemory auto-chunks buffers to <= max_seg_size, so
@@ -319,7 +320,14 @@ int UrmaContext::registerMemoryRegion(uint64_t va, size_t length) {
     urma_reg_seg_flag_t flag = {};
     flag.bs.token_policy = URMA_TOKEN_NONE;
     flag.bs.cacheable = URMA_NON_CACHEABLE;
-    flag.bs.access = URMA_ACCESS_READ | URMA_ACCESS_WRITE | URMA_ACCESS_ATOMIC;
+    if (remote_accessible) {
+        flag.bs.access =
+            URMA_ACCESS_READ | URMA_ACCESS_WRITE | URMA_ACCESS_ATOMIC;
+    } else {
+        // Local-only segments must not be reachable by remote RMA. The URMA
+        // access flags are mutually exclusive with LOCAL_ONLY, so use it alone.
+        flag.bs.access = URMA_ACCESS_LOCAL_ONLY;
+    }
     flag.bs.token_id_valid = 0;
     flag.bs.reserved = 0;
 

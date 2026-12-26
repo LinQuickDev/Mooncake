@@ -10,6 +10,19 @@
 #include <shared_mutex>
 #include <vector>
 
+namespace mooncake {
+namespace mock_urma {
+// Access flags of every segment registered through the mock, in order. Tests
+// declare these functions themselves; this file is the only definition.
+struct Registration {
+    uint64_t va;
+    uint64_t length;
+    uint32_t access;
+};
+static std::vector<Registration> registrations;
+}  // namespace mock_urma
+}  // namespace mooncake
+
 namespace {
 
 struct JfcState {
@@ -73,6 +86,7 @@ urma_status_t urma_uninit(void) {
     seg_map.clear();
     jetty_map.clear();
     target_jetty_map.clear();
+    mooncake::mock_urma::registrations.clear();
     return URMA_SUCCESS;
 }
 
@@ -295,6 +309,9 @@ urma_target_seg_t *urma_register_seg(urma_context_t *ctx, urma_seg_cfg_t *cfg) {
     seg->seg.ubva.va = cfg->va;
     seg->seg.len = cfg->len;
     seg->seg.token_id = cfg->token_value.token;
+    mooncake::mock_urma::registrations.push_back(
+        {cfg->va, static_cast<uint64_t>(cfg->len),
+         static_cast<uint32_t>(cfg->flag.bs.access)});
     seg_map[seg] = 1;
     return seg;
 }
@@ -493,3 +510,19 @@ int urma_poll_jfc(urma_jfc_t *jfc, int num_entries, urma_cr_t *cr_list) {
     }
     return num_completed;
 }
+
+namespace mooncake {
+namespace mock_urma {
+
+std::vector<Registration> getRegistrations() {
+    std::shared_lock<std::shared_mutex> lock(g_rw_mutex);
+    return registrations;
+}
+
+void clearRegistrations() {
+    std::unique_lock<std::shared_mutex> lock(g_rw_mutex);
+    registrations.clear();
+}
+
+}  // namespace mock_urma
+}  // namespace mooncake

@@ -102,8 +102,6 @@ int UbTransport::registerLocalMemory(void* addr, size_t length,
                                      const std::string& name,
                                      bool remote_accessible,
                                      bool update_metadata) {
-    (void)remote_accessible;
-
     // Mooncake#3503: UrmaContext previously clamped registrations to
     // max_seg_size while publishing the full BufferDesc.length. Split buffers
     // larger than max_seg_size into <= max_seg_size chunks, register each as
@@ -186,7 +184,8 @@ int UbTransport::registerLocalMemory(void* addr, size_t length,
         for (size_t ctx_idx = 0; ctx_idx < context_list_.size(); ++ctx_idx) {
             auto& context = context_list_[ctx_idx];
             int ret = context->registerMemoryRegion(
-                reinterpret_cast<uint64_t>(chunk_addr), chunk_len);
+                reinterpret_cast<uint64_t>(chunk_addr), chunk_len,
+                remote_accessible);
             if (ret) {
                 LOG(ERROR) << "UbTransport: cannot register LocalMemory (chunk "
                            << ci << ")";
@@ -205,6 +204,13 @@ int UbTransport::registerLocalMemory(void* addr, size_t length,
                 rollbackChunks(ci);
                 return ret;
             }
+        }
+
+        if (!remote_accessible) {
+            // Keep one tseg slot per context so metadata decoding still sees a
+            // non-empty tseg array, but publish only empty strings: peers must
+            // not be able to import a local-only segment.
+            for (auto& entry : buffer_desc.tseg) entry.clear();
         }
 
         if (ci == 0 && name == kWildcardLocation) {
@@ -465,8 +471,13 @@ static uint64_t ubBytesUntilBufferEnd(
     auto is_valid_buffer = [&](int i) {
         if (i < 0 || static_cast<size_t>(i) >= buffers.size()) return false;
         const auto& buffer = buffers[static_cast<size_t>(i)];
-        if (buffer.tseg.empty()) return false;
-        if (!require_remote_seg && buffer.l_seg_index.empty()) return false;
+        const bool has_remote_seg = std::any_of(
+            buffer.tseg.begin(), buffer.tseg.end(),
+            [](const std::string& entry) { return !entry.empty(); });
+        const bool has_local_seg = !buffer.l_seg_index.empty();
+        if (require_remote_seg ? !has_remote_seg
+                               : (!has_remote_seg && !has_local_seg))
+            return false;
         return bufferCoversPoint(buffer.addr, buffer.length, address);
     };
 
@@ -534,6 +545,12 @@ struct UbSliceLengthCalculator {
         return slice_length;
     }
 };
+
+// Defined below, next to UbTransport::selectDevice.
+static int selectDeviceImpl(Transport::SegmentDesc* desc, uint64_t offset,
+                            size_t length, std::string_view hint,
+                            int& buffer_id, int& device_id, int retry_cnt,
+                            bool require_remote_seg);
 
 Status UbTransport::submitTransferTask(
     const std::vector<TransferTask*>& task_list) {
@@ -603,9 +620,10 @@ Status UbTransport::submitTransferTask(
 
         auto request_buffer_id = -1, request_device_id = -1;
         if (request.advise_retry_cnt == 0 &&
-            selectDevice(local_segment_desc.get(), (uint64_t)request.source,
-                         request.length, request_buffer_id,
-                         request_device_id)) {
+            selectDeviceImpl(local_segment_desc.get(), (uint64_t)request.source,
+                             request.length, /*hint=*/"", request_buffer_id,
+                             request_device_id,
+                             /*retry_cnt=*/0, /*require_remote_seg=*/false)) {
             request_buffer_id = -1;
             request_device_id = -1;
         }
@@ -616,8 +634,6 @@ Status UbTransport::submitTransferTask(
              request_buffer_id < 0 ||
              static_cast<size_t>(request_buffer_id) >=
                  local_segment_desc->buffers.size() ||
-             static_cast<size_t>(request_device_id) >=
-                 local_segment_desc->buffers[request_buffer_id].tseg.size() ||
              static_cast<size_t>(request_device_id) >=
                  local_segment_desc->buffers[request_buffer_id]
                      .l_seg_index.size())) {
@@ -659,10 +675,11 @@ Status UbTransport::submitTransferTask(
             int retry_cnt = request.advise_retry_cnt;
             bool found_device = (buffer_id >= 0 && device_id >= 0);
             while (retry_cnt < kMaxRetryCount && !found_device) {
-                if (selectDevice(local_segment_desc.get(),
-                                 reinterpret_cast<uint64_t>(source_addr),
-                                 slice_length, buffer_id, device_id,
-                                 retry_cnt++))
+                if (selectDeviceImpl(local_segment_desc.get(),
+                                     reinterpret_cast<uint64_t>(source_addr),
+                                     slice_length, /*hint=*/"", buffer_id,
+                                     device_id, retry_cnt++,
+                                     /*require_remote_seg=*/false))
                     continue;
                 if (device_id < 0 ||
                     static_cast<size_t>(device_id) >= context_list_.size())
@@ -673,9 +690,10 @@ Status UbTransport::submitTransferTask(
                                          local_segment_desc->buffers.size())
                     continue;
                 const auto& local_buf = local_segment_desc->buffers[buffer_id];
-                if (static_cast<size_t>(device_id) >= local_buf.tseg.size() ||
-                    static_cast<size_t>(device_id) >=
-                        local_buf.l_seg_index.size())
+                // Local-only buffers publish empty tseg entries; the local
+                // path only needs the per-context l_seg_index.
+                if (static_cast<size_t>(device_id) >=
+                    local_buf.l_seg_index.size())
                     continue;
                 found_device = true;
                 break;
@@ -870,22 +888,25 @@ static int topologyIndexToDeviceId(const Transport::SegmentDesc* desc,
 
 static bool hasValidSegment(const Transport::SegmentDesc* desc,
                             const TransferMetadata::BufferDesc& buffer,
-                            int device_id) {
+                            int device_id, bool require_remote_seg) {
     if (device_id < 0) return false;
     const size_t id = static_cast<size_t>(device_id);
-    return id < desc->devices.size() && id < buffer.tseg.size() &&
-           !buffer.tseg[id].empty();
+    if (id >= desc->devices.size()) return false;
+    if (id < buffer.tseg.size() && !buffer.tseg[id].empty()) return true;
+    if (require_remote_seg) return false;
+    // Local-only source buffers publish empty tseg entries and keep a local
+    // l_seg_index slot. Target selection stays strict above.
+    return id < buffer.l_seg_index.size();
 }
 
-int UbTransport::selectDevice(SegmentDesc* desc, uint64_t offset, size_t length,
-                              int& buffer_id, int& device_id, int retry_cnt) {
-    return selectDevice(desc, offset, length, "", buffer_id, device_id,
-                        retry_cnt);
-}
-
-int UbTransport::selectDevice(SegmentDesc* desc, uint64_t offset, size_t length,
-                              std::string_view hint, int& buffer_id,
-                              int& device_id, int retry_cnt) {
+// require_remote_seg=false is only for selecting a local source buffer, which
+// may be local-only (empty tseg entries) and is indexed through l_seg_index.
+// Target selection, including the local loopback, keeps the strict default so
+// it never resolves to an empty tseg.
+static int selectDeviceImpl(Transport::SegmentDesc* desc, uint64_t offset,
+                            size_t length, std::string_view hint,
+                            int& buffer_id, int& device_id, int retry_cnt,
+                            bool require_remote_seg) {
     if (desc == nullptr) {
         LOG(ERROR) << "UbTransport Get Segment Desc failed";
         return ERR_ADDRESS_NOT_REGISTERED;
@@ -896,21 +917,25 @@ int UbTransport::selectDevice(SegmentDesc* desc, uint64_t offset, size_t length,
         if (candidate < 0 || static_cast<size_t>(candidate) >= buffers.size())
             return false;
         const auto& buffer = buffers[static_cast<size_t>(candidate)];
-        if (buffer.tseg.empty() ||
+        if ((buffer.tseg.empty() &&
+             (require_remote_seg || buffer.l_seg_index.empty())) ||
             !bufferCoversRange(buffer.addr, buffer.length, offset, length)) {
             return false;
         }
-        const std::function<bool(int)> device_filter = [desc, &buffer](int id) {
-            return hasValidSegment(desc, buffer,
-                                   topologyIndexToDeviceId(desc, id));
-        };
+        const std::function<bool(int)> device_filter =
+            [desc, &buffer, require_remote_seg](int id) {
+                return hasValidSegment(desc, buffer,
+                                       topologyIndexToDeviceId(desc, id),
+                                       require_remote_seg);
+            };
         // A hinted device without a segment for this buffer is treated like an
         // unknown hint and falls back to the normal selection.
         auto pick = [&](const std::string& location) -> int {
             if (!hint.empty()) {
                 const int hinted = topologyIndexToDeviceId(
                     desc, desc->topology.getDeviceIndex(location, hint));
-                if (hasValidSegment(desc, buffer, hinted)) return hinted;
+                if (hasValidSegment(desc, buffer, hinted, require_remote_seg))
+                    return hinted;
             }
             return topologyIndexToDeviceId(
                 desc, desc->topology.selectDevice(location, retry_cnt,
@@ -934,6 +959,19 @@ int UbTransport::selectDevice(SegmentDesc* desc, uint64_t offset, size_t length,
         if (try_buffer(candidate)) return 0;
     }
     return ERR_ADDRESS_NOT_REGISTERED;
+}
+
+int UbTransport::selectDevice(SegmentDesc* desc, uint64_t offset, size_t length,
+                              int& buffer_id, int& device_id, int retry_cnt) {
+    return selectDeviceImpl(desc, offset, length, "", buffer_id, device_id,
+                            retry_cnt, /*require_remote_seg=*/true);
+}
+
+int UbTransport::selectDevice(SegmentDesc* desc, uint64_t offset, size_t length,
+                              std::string_view hint, int& buffer_id,
+                              int& device_id, int retry_cnt) {
+    return selectDeviceImpl(desc, offset, length, hint, buffer_id, device_id,
+                            retry_cnt, /*require_remote_seg=*/true);
 }
 
 int UbTransport::initializeUbResources(UbTransport* t) {
