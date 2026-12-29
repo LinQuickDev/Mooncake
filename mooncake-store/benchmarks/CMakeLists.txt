@@ -52,6 +52,12 @@ target_link_libraries(
   batch_evict_bench PRIVATE master_service_test_peer cachelib_memory_allocator
                             gflags::gflags glog::glog pthread)
 
+# Add native multi-threaded Store BatchGet benchmark executable
+add_executable(store_kv_bench_native store_kv_bench_native.cpp)
+target_link_libraries(store_kv_bench_native PRIVATE mooncake_store
+                                                    gflags::gflags glog::glog
+                                                    pthread)
+
 add_executable(batch_oplog_promotion_bench batch_oplog_promotion_bench.cpp)
 target_link_libraries(batch_oplog_promotion_bench PRIVATE mooncake_store
                                                           gflags::gflags)
