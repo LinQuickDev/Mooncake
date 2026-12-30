@@ -428,12 +428,17 @@ void BatchOpLogStreamCompactor::PrunePublishedSnapshots(
     const auto cancelled = [this, &lease] {
         return StopRequested() || !lease.IsHeld();
     };
+    // The snapshot files are validated on the first round of this cycle;
+    // later rounds only advance the floor and delete, which keeps the
+    // per-round cost to a handful of small etcd requests.
+    bool first_round = true;
     for (;;) {
         BatchOpLogPruningCoordinator pruning(
             backend_, object_store_, cluster_id_, snapshot_root_, source_id_);
         const ErrorCode err =
             pruning.Run(lease, cancelled, UINT64_MAX, {}, true,
-                        pruning_options_.max_batches_per_round);
+                        pruning_options_.max_batches_per_round, first_round);
+        first_round = false;
         if (err != ErrorCode::OK) {
             LOG(WARNING) << "Per-stream OpLog pruning deferred: source="
                          << source_id_ << ", err=" << toString(err);

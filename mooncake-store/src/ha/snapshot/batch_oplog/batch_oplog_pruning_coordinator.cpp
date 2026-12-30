@@ -117,7 +117,7 @@ ErrorCode BatchOpLogPruningCoordinator::Run(
     const SnapshotMaintenanceLease& lease,
     const std::function<bool()>& cancelled, uint64_t max_floor,
     const std::vector<KvCompare>& fences, bool delete_batches,
-    uint64_t max_batches_per_round) {
+    uint64_t max_batches_per_round, bool validate_snapshots) {
     HAMetricManager::SnapshotOperationTimer metric_timer(
         HAMetricManager::SnapshotOperation::Prune);
     const auto latest_key =
@@ -201,11 +201,16 @@ ErrorCode BatchOpLogPruningCoordinator::Run(
         return metric_timer.Success(ErrorCode::OK);
     }
 
-    if (!ValidateSnapshot(object_store_, snapshot_root_, latest,
-                          *latest_descriptor, stopped) ||
-        !ValidateSnapshot(object_store_, snapshot_root_, fallback,
-                          *fallback_descriptor, stopped))
+    // The transaction below still compares the published pointers, so a
+    // snapshot replaced since validation fails the compare instead of
+    // having its batches deleted.
+    if (validate_snapshots &&
+        (!ValidateSnapshot(object_store_, snapshot_root_, latest,
+                           *latest_descriptor, stopped) ||
+         !ValidateSnapshot(object_store_, snapshot_root_, fallback,
+                           *fallback_descriptor, stopped))) {
         return ErrorCode::INTERNAL_ERROR;
+    }
     if (stopped()) return ErrorCode::ETCD_TRANSACTION_FAIL;
 
     KvTxn txn;

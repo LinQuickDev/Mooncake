@@ -1912,6 +1912,17 @@ ErrorCode MasterService::StartSlotOwnerHeartbeat() {
 // vsegment auto-plan 发布侧重试的最小间隔（心跳兜底与 mount 加速两个触发
 // 点共享节流，防 mount 风暴/多 submaster 心跳打爆 etcd）。
 static constexpr std::chrono::seconds kVSegmentAutoPlanMinRetryInterval{10};
+
+// How long PutEnd waits for a slot in the open batch OpLog record before
+// refusing the write. Clusters of slow etcd applies measured so far lasted
+// well under a second; two seconds rides those out while still returning
+// an error to the client before a typical RPC timeout.
+static constexpr std::chrono::milliseconds kOpLogAdmissionTimeout{2000};
+// Idle writer linger: let committed entries accumulate this long before
+// sealing a record, so sparse traffic produces fewer, larger records and
+// therefore fewer etcd keys to range over and prune. PutEnd never waits for
+// durability; only vsegment commits do, and they absorb this delay.
+static constexpr std::chrono::milliseconds kOpLogBatchLinger{20};
 // W6 静默期信号（集群级）：auto-plan 首写一次定型（first-writer-wins），
 // member_count 刚满足的瞬间、滚动部署中段就发布会得到覆盖不完整拓扑的一次
 // 性快照。墙钟毫秒写入 etcd 共享 key——任意 submaster 的 mount/remount 均刷
@@ -10284,6 +10295,25 @@ auto MasterService::PutEndInternal(const UUID& client_id,
     if (!OwnsSlot(cvm::KeySlot(object_id.tenant_id, object_id.user_key)))
         return tl::make_unexpected(ErrorCode::SLOT_NOT_OWNED);
 #endif
+    // Every visible state change below (replica completion, write
+    // admission) must be covered by a durable OpLog entry, so admission into
+    // the writer precedes it. Waiting happens before the shard lock is
+    // taken and is bounded: when the open batch stays full past the
+    // deadline the write is refused and the caller sees the failure instead
+    // of an acknowledged write that no standby can replay. The reservation
+    // is committed at the tail; every early return below releases it.
+    std::optional<OrderedOpLogWriter::Reservation> oplog_reservation;
+    if (enable_oplog_ && ordered_oplog_writer_) {
+        auto reservation = ordered_oplog_writer_->ReserveBatchWithWait(
+            1, kOpLogAdmissionTimeout);
+        if (!reservation) {
+            HAMetricManager::instance().inc_oplog_dropped_put_end();
+            LOG(WARNING) << "PutEnd: OpLog admission failed for key=" << key
+                         << ", err=" << static_cast<int>(reservation.error());
+            return tl::make_unexpected(reservation.error());
+        }
+        oplog_reservation.emplace(std::move(reservation.value()));
+    }
     SpDiag::PerfPoint pt_shard_lock_wait(
         PerfKey::MASTER_PUT_END_SHARD_LOCK_WAIT, SpDiag::PerfLevel::MODULE);
     pt_shard_lock_wait.Start();
@@ -10527,15 +10557,21 @@ auto MasterService::PutEndInternal(const UUID& client_id,
     (void)write_batch_size;
     (void)overwrite;
 
-    if (enable_oplog_ && ordered_oplog_writer_) {
+    if (oplog_reservation) {
         SpDiag::PerfPoint pt_object_oplog(PerfKey::MASTER_PUT_END_OBJECT_OPLOG,
                                           SpDiag::PerfLevel::MODULE);
         pt_object_oplog.Start();
         std::string payload = SerializeMetadataForOpLog(metadata);
-        auto result = AppendOpLogVisibleBeforeDurable(
-            OpType::PUT_END, object_id.tenant_id.value(), key, payload);
+        auto result = AppendReservedOpLogWithDurableFinalize(
+            std::move(*oplog_reservation), OpType::PUT_END,
+            object_id.tenant_id.value(), key, payload, nullptr);
+        oplog_reservation.reset();
         pt_object_oplog.End(result ? 0 : -1);
         if (!result) {
+            // The in-memory state has already advanced, so this is a
+            // visibility the standby cannot replay. Only writer shutdown
+            // or terminal failure can land here after admission succeeded.
+            HAMetricManager::instance().inc_oplog_dropped_put_end();
             LOG(WARNING) << "PutEnd: OpLog queue failed for key=" << key
                          << ", err=" << static_cast<int>(result.error());
         }
@@ -17398,6 +17434,7 @@ ErrorCode MasterService::InitializeBatchOpLogWriter(
     OrderedOpLogWriterConfig writer_config;
     writer_config.max_entries_per_batch = oplog_batch_max_entries_;
     writer_config.initial_durable_prefix = durable_prefix;
+    writer_config.batch_linger = kOpLogBatchLinger;
     OpLogBatchStorage* storage_ptr = storage.get();
     const ViewVersionId producer_view_version = view_version_;
     OrderedOpLogWriter::WriteBatchFn write_batch =

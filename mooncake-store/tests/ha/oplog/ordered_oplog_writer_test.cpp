@@ -1853,4 +1853,238 @@ TEST(OrderedOpLogWriterAdmissionTest, CommitBatchRejectsSlotMismatch) {
     writer.Abort(std::move(*next));
 }
 
+TEST(OrderedOpLogWriterAdmissionTest, ReserveWithWaitWaitsForAbortedSlot) {
+    FakeBatchWriter storage;
+    OrderedOpLogWriter writer(
+        OrderedOpLogWriterConfig{.max_entries_per_batch = 1},
+        [&](const OpLogBatchRecord& batch,
+            const DurablePrefix& expected_prefix) {
+            return storage.Write(batch, expected_prefix);
+        });
+    auto held = writer.Reserve();
+    ASSERT_TRUE(held.has_value());
+
+    std::promise<tl::expected<OrderedOpLogWriter::Reservation, ErrorCode>>
+        result;
+    auto waiter = std::async(std::launch::async, [&] {
+        return writer.ReserveBatchWithWait(1, std::chrono::seconds(10));
+    });
+    ASSERT_EQ(std::future_status::timeout,
+              waiter.wait_for(std::chrono::milliseconds(50)));
+
+    writer.Abort(std::move(*held));
+    ASSERT_EQ(std::future_status::ready,
+              waiter.wait_for(std::chrono::seconds(2)));
+    ASSERT_TRUE(waiter.get().has_value());
+    writer.Stop();
+}
+
+TEST(OrderedOpLogWriterAdmissionTest,
+     ReserveWithWaitWaitsThroughBacklogUntilRecordDurable) {
+    FakeBatchWriter storage;
+    OrderedOpLogWriter writer(
+        OrderedOpLogWriterConfig{.max_entries_per_batch = 1},
+        [&](const OpLogBatchRecord& batch,
+            const DurablePrefix& expected_prefix) {
+            return storage.Write(batch, expected_prefix);
+        });
+    writer.Start();
+    storage.BlockWrites();
+    auto first = writer.Reserve();
+    ASSERT_TRUE(first.has_value());
+    ASSERT_TRUE(
+        writer.Commit(std::move(*first), MakeEntry("k1"), [](const auto&) {})
+            .has_value());
+    ASSERT_TRUE(storage.WaitForBlockedWrite());
+    // The sealed record no longer counts against admission; the backlog
+    // entry does, and with a cap of one the batch is now full.
+    auto second = writer.Reserve();
+    ASSERT_TRUE(second.has_value());
+    ASSERT_TRUE(
+        writer.Commit(std::move(*second), MakeEntry("k2"), [](const auto&) {})
+            .has_value());
+    ASSERT_EQ(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED,
+              writer.Reserve().error());
+
+    auto waiter = std::async(std::launch::async, [&] {
+        return writer.ReserveBatchWithWait(1, std::chrono::seconds(10));
+    });
+    ASSERT_EQ(std::future_status::timeout,
+              waiter.wait_for(std::chrono::milliseconds(50)));
+
+    storage.UnblockWrites();
+    ASSERT_EQ(std::future_status::ready,
+              waiter.wait_for(std::chrono::seconds(5)));
+    auto admitted = waiter.get();
+    ASSERT_TRUE(admitted.has_value());
+    ASSERT_TRUE(storage.WaitForWrites(1));
+    writer.Abort(std::move(*admitted));
+    writer.Stop();
+}
+
+TEST(OrderedOpLogWriterAdmissionTest, ReserveWithWaitTimesOutAsPendingLimit) {
+    FakeBatchWriter storage;
+    OrderedOpLogWriter writer(
+        OrderedOpLogWriterConfig{.max_entries_per_batch = 1},
+        [&](const OpLogBatchRecord& batch,
+            const DurablePrefix& expected_prefix) {
+            return storage.Write(batch, expected_prefix);
+        });
+    auto held = writer.Reserve();
+    ASSERT_TRUE(held.has_value());
+
+    const auto started = std::chrono::steady_clock::now();
+    auto timed_out =
+        writer.ReserveBatchWithWait(1, std::chrono::milliseconds(80));
+    const auto elapsed = std::chrono::steady_clock::now() - started;
+
+    ASSERT_FALSE(timed_out.has_value());
+    EXPECT_EQ(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED, timed_out.error());
+    EXPECT_GE(elapsed, std::chrono::milliseconds(70));
+    EXPECT_LT(elapsed, std::chrono::seconds(2));
+
+    // Oversized groups never fit, so waiting cannot help them.
+    auto oversized = writer.ReserveBatchWithWait(2, std::chrono::seconds(10));
+    ASSERT_FALSE(oversized.has_value());
+    EXPECT_EQ(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED, oversized.error());
+    writer.Abort(std::move(*held));
+    writer.Stop();
+}
+
+TEST(OrderedOpLogWriterAdmissionTest, ReserveWithWaitStopsUnavailable) {
+    FakeBatchWriter storage;
+    OrderedOpLogWriter writer(
+        OrderedOpLogWriterConfig{.max_entries_per_batch = 1},
+        [&](const OpLogBatchRecord& batch,
+            const DurablePrefix& expected_prefix) {
+            return storage.Write(batch, expected_prefix);
+        });
+    writer.Start();
+    auto held = writer.Reserve();
+    ASSERT_TRUE(held.has_value());
+    auto waiter = std::async(std::launch::async, [&] {
+        return writer.ReserveBatchWithWait(1, std::chrono::seconds(10));
+    });
+    ASSERT_EQ(std::future_status::timeout,
+              waiter.wait_for(std::chrono::milliseconds(50)));
+
+    writer.Stop();
+    ASSERT_EQ(std::future_status::ready,
+              waiter.wait_for(std::chrono::seconds(2)));
+    auto result = waiter.get();
+    ASSERT_FALSE(result.has_value());
+    EXPECT_EQ(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS, result.error());
+    writer.Abort(std::move(*held));
+}
+
+TEST(OrderedOpLogWriterLingerTest, SparseCommitsJoinOneRecord) {
+    FakeBatchWriter storage;
+    OrderedOpLogWriter writer(
+        OrderedOpLogWriterConfig{.max_entries_per_batch = 1024,
+                                 .batch_linger = std::chrono::milliseconds(150)},
+        [&](const OpLogBatchRecord& batch,
+            const DurablePrefix& expected_prefix) {
+            return storage.Write(batch, expected_prefix);
+        });
+    writer.Start();
+    for (int i = 0; i < 3; ++i) {
+        auto reservation = writer.Reserve();
+        ASSERT_TRUE(reservation.has_value());
+        ASSERT_TRUE(writer
+                        .Commit(std::move(*reservation),
+                                MakeEntry("k" + std::to_string(i)),
+                                [](const auto&) {})
+                        .has_value());
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    }
+    // No record is sealed before the linger elapses.
+    EXPECT_EQ(0, storage.Batches().size());
+    ASSERT_TRUE(storage.WaitForWrites(1));
+    const auto batches = storage.Batches();
+    ASSERT_EQ(1u, batches.size());
+    EXPECT_EQ(3u, batches[0].entries.size());
+    writer.Stop();
+}
+
+TEST(OrderedOpLogWriterLingerTest, FullRecordSealsWithoutWaiting) {
+    FakeBatchWriter storage;
+    OrderedOpLogWriter writer(
+        OrderedOpLogWriterConfig{.max_entries_per_batch = 2,
+                                 .batch_linger = std::chrono::seconds(30)},
+        [&](const OpLogBatchRecord& batch,
+            const DurablePrefix& expected_prefix) {
+            return storage.Write(batch, expected_prefix);
+        });
+    writer.Start();
+    for (int i = 0; i < 2; ++i) {
+        auto reservation = writer.Reserve();
+        ASSERT_TRUE(reservation.has_value());
+        ASSERT_TRUE(writer
+                        .Commit(std::move(*reservation),
+                                MakeEntry("k" + std::to_string(i)),
+                                [](const auto&) {})
+                        .has_value());
+    }
+    ASSERT_TRUE(storage.WaitForWrites(1));
+    EXPECT_EQ(2u, storage.Batches()[0].entries.size());
+    writer.Stop();
+}
+
+TEST(OrderedOpLogWriterLingerTest, BacklogSealsWhenInFlightRecordDone) {
+    FakeBatchWriter storage;
+    OrderedOpLogWriter writer(
+        OrderedOpLogWriterConfig{.max_entries_per_batch = 1024,
+                                 .batch_linger = std::chrono::seconds(30)},
+        [&](const OpLogBatchRecord& batch,
+            const DurablePrefix& expected_prefix) {
+            return storage.Write(batch, expected_prefix);
+        });
+    writer.Start();
+    storage.BlockWrites();
+    auto first = writer.Reserve();
+    ASSERT_TRUE(first.has_value());
+    ASSERT_TRUE(
+        writer.Commit(std::move(*first), MakeEntry("k1"), [](const auto&) {})
+            .has_value());
+    ASSERT_TRUE(storage.WaitForBlockedWrite());
+    for (const char* key : {"k2", "k3"}) {
+        auto reservation = writer.Reserve();
+        ASSERT_TRUE(reservation.has_value());
+        ASSERT_TRUE(
+            writer.Commit(std::move(*reservation), MakeEntry(key),
+                          [](const auto&) {})
+                .has_value());
+    }
+    storage.UnblockWrites();
+    // The backlog is sealed as soon as the blocked record is durable, not
+    // after the linger.
+    ASSERT_TRUE(storage.WaitForWrites(2));
+    const auto batches = storage.Batches();
+    ASSERT_EQ(2u, batches.size());
+    EXPECT_EQ(1u, batches[0].entries.size());
+    EXPECT_EQ(2u, batches[1].entries.size());
+    writer.Stop();
+}
+
+TEST(OrderedOpLogWriterLingerTest, StopFlushesLingeringCommits) {
+    FakeBatchWriter storage;
+    OrderedOpLogWriter writer(
+        OrderedOpLogWriterConfig{.max_entries_per_batch = 1024,
+                                 .batch_linger = std::chrono::seconds(30)},
+        [&](const OpLogBatchRecord& batch,
+            const DurablePrefix& expected_prefix) {
+            return storage.Write(batch, expected_prefix);
+        });
+    writer.Start();
+    auto reservation = writer.Reserve();
+    ASSERT_TRUE(reservation.has_value());
+    auto pending =
+        writer.Commit(std::move(*reservation), MakeEntry("k1"), [](const auto&) {});
+    ASSERT_TRUE(pending.has_value());
+    writer.Stop();
+    ASSERT_EQ(1u, storage.Batches().size());
+    EXPECT_EQ(ErrorCode::OK, writer.WaitDurable(pending.value().sequence_id(),
+                                                std::chrono::milliseconds(0)));
+}
+
 }  // namespace mooncake::test

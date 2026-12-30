@@ -22,6 +22,14 @@ struct OrderedOpLogWriterConfig {
     size_t max_entries_per_batch{1024};
     DurablePrefix initial_durable_prefix{};
     std::chrono::milliseconds retry_timeout{0};
+    // How long committed entries may accumulate before the writer thread
+    // seals them into a batch record when it would otherwise be idle. Zero
+    // seals on every commit (one record per burst). A backlog is always
+    // sealed immediately, so this only widens records under sparse traffic:
+    // fewer, larger records mean fewer etcd keys for the same entries,
+    // which makes replay range reads and pruning cheaper. Callers that wait
+    // for durability see up to this much extra latency.
+    std::chrono::milliseconds batch_linger{0};
 };
 
 enum class OrderedOpLogWriterTerminalReason {
@@ -86,6 +94,14 @@ class OrderedOpLogWriter {
     // larger than max_entries_per_batch is rejected up front instead of
     // producing an oversized record the backend might refuse.
     tl::expected<Reservation, ErrorCode> ReserveBatch(size_t entry_count);
+    // Same admission rules as ReserveBatch, but when the open batch is full
+    // the caller blocks until slots free up or `timeout` elapses, re-checking
+    // on every writer state change. A still-full batch on timeout yields
+    // TASK_PENDING_LIMIT_EXCEEDED; a write retry in progress is waited
+    // through, since the slots reopen once the in-flight record is durable.
+    // Terminal failure and Stop() return their own errors without waiting.
+    tl::expected<Reservation, ErrorCode> ReserveBatchWithWait(
+        size_t entry_count, std::chrono::milliseconds timeout);
     virtual tl::expected<PendingHandle, ErrorCode> Commit(
         Reservation&& reservation, OpLogEntry entry, DurableCallback callback);
     // Commit all entries as one indivisible group: they are sealed into a

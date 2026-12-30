@@ -80,6 +80,29 @@ struct OrderedOpLogWriter::Impl {
         }
     }
 
+    // Called with mutex held and admission already decided. Creates the
+    // reservation and takes its slots.
+    OrderedOpLogWriter::Reservation AcquireSlots(
+        size_t entry_count, OrderedOpLogWriter* owner) {
+        const uint64_t id = next_reservation_id++;
+        active_reservations.insert(id);
+        open_waiting_slots += entry_count;
+        PublishRuntime();
+        return OrderedOpLogWriter::Reservation(owner, id, entry_count);
+    }
+
+    // Called with mutex held after entries were pushed to
+    // committed_entries. Without a linger the record is sealed at once. With
+    // a linger, an idle writer leaves the entries unsealed so that commits
+    // arriving within the linger join the same record; the writer thread
+    // seals them when the linger elapses or the record is full. A busy
+    // writer seals the backlog as soon as the in-flight record completes.
+    void SealAfterCommit() {
+        if (config.batch_linger.count() <= 0) {
+            SealCommittedEntriesIfIdle();
+        }
+    }
+
     void SealCommittedEntriesIfIdle() {
         if (batch_busy || committed_entries.empty()) {
             return;
@@ -287,11 +310,42 @@ OrderedOpLogWriter::ReserveBatch(size_t entry_count) {
             impl_->config.max_entries_per_batch - entry_count) {
         return tl::make_unexpected(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
     }
-    const uint64_t id = impl_->next_reservation_id++;
-    impl_->active_reservations.insert(id);
-    impl_->open_waiting_slots += entry_count;
-    impl_->PublishRuntime();
-    return Reservation(this, id, entry_count);
+    return impl_->AcquireSlots(entry_count, this);
+}
+
+tl::expected<OrderedOpLogWriter::Reservation, ErrorCode>
+OrderedOpLogWriter::ReserveBatchWithWait(size_t entry_count,
+                                         std::chrono::milliseconds timeout) {
+    std::unique_lock<std::mutex> lock(impl_->mutex);
+    if (entry_count == 0) {
+        return tl::make_unexpected(ErrorCode::INVALID_PARAMS);
+    }
+    const auto deadline = std::chrono::steady_clock::now() + timeout;
+    for (;;) {
+        if (impl_->terminal_state.has_value()) {
+            return tl::make_unexpected(impl_->terminal_state->error);
+        }
+        if (impl_->stop_requested) {
+            return tl::make_unexpected(ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+        }
+        const bool has_room =
+            entry_count <= impl_->config.max_entries_per_batch &&
+            impl_->open_waiting_slots <=
+                impl_->config.max_entries_per_batch - entry_count;
+        if (impl_->accepting && has_room) {
+            return impl_->AcquireSlots(entry_count, this);
+        }
+        if (std::chrono::steady_clock::now() >= deadline) {
+            if (!impl_->accepting) {
+                return tl::make_unexpected(
+                    ErrorCode::UNAVAILABLE_IN_CURRENT_STATUS);
+            }
+            return tl::make_unexpected(ErrorCode::TASK_PENDING_LIMIT_EXCEEDED);
+        }
+        // No predicate: every wake re-evaluates room, acceptance and the
+        // deadline, so a lost or early notification only costs one more wait.
+        impl_->cv.wait_until(lock, deadline);
+    }
 }
 
 tl::expected<OrderedOpLogWriter::PendingHandle, ErrorCode>
@@ -309,6 +363,7 @@ OrderedOpLogWriter::Commit(Reservation&& reservation, OpLogEntry entry,
         reservation.id_ = 0;
         reservation.slots_ = 0;
         impl_->PublishRuntime();
+        impl_->cv.notify_all();
         return tl::make_unexpected(error);
     };
     if (impl_->terminal_state.has_value()) {
@@ -339,7 +394,7 @@ OrderedOpLogWriter::Commit(Reservation&& reservation, OpLogEntry entry,
     HAMetricManager::instance().set_batch_record_committed_queue_depth(
         impl_->committed_entries.size() + impl_->ready_entries.size());
 #endif
-    impl_->SealCommittedEntriesIfIdle();
+    impl_->SealAfterCommit();
     impl_->PublishRuntime();
     impl_->cv.notify_all();
     return PendingHandle(sequence_id);
@@ -361,6 +416,7 @@ OrderedOpLogWriter::CommitBatch(Reservation&& reservation,
         reservation.id_ = 0;
         reservation.slots_ = 0;
         impl_->PublishRuntime();
+        impl_->cv.notify_all();
         return tl::make_unexpected(error);
     };
     if (entries.empty() || entries.size() != reservation.slots_) {
@@ -402,7 +458,7 @@ OrderedOpLogWriter::CommitBatch(Reservation&& reservation,
     HAMetricManager::instance().set_batch_record_committed_queue_depth(
         impl_->committed_entries.size() + impl_->ready_entries.size());
 #endif
-    impl_->SealCommittedEntriesIfIdle();
+    impl_->SealAfterCommit();
     impl_->PublishRuntime();
     impl_->cv.notify_all();
     return handles;
@@ -418,6 +474,7 @@ void OrderedOpLogWriter::Abort(Reservation&& reservation) {
     reservation.id_ = 0;
     reservation.slots_ = 0;
     impl_->PublishRuntime();
+    impl_->cv.notify_all();
 }
 
 async_simple::Future<ErrorCode> OrderedOpLogWriter::AwaitDurable(
@@ -550,8 +607,27 @@ void OrderedOpLogWriter::Start() {
                 std::unique_lock<std::mutex> lock(impl_->mutex);
                 impl_->cv.wait(lock, [&] {
                     return impl_->stop_requested ||
-                           !impl_->ready_entries.empty();
+                           !impl_->ready_entries.empty() ||
+                           !impl_->committed_entries.empty();
                 });
+                if (impl_->ready_entries.empty() &&
+                    !impl_->committed_entries.empty()) {
+                    // The writer is idle and commits are waiting for the
+                    // linger: let the record grow until the linger elapses,
+                    // it reaches the entry cap, or Stop() is requested. A
+                    // backlog that already fills a record skips the wait.
+                    const auto seal_deadline =
+                        std::chrono::steady_clock::now() +
+                        impl_->config.batch_linger;
+                    while (!impl_->stop_requested &&
+                           impl_->committed_entries.size() <
+                               impl_->config.max_entries_per_batch &&
+                           impl_->cv.wait_until(lock, seal_deadline) !=
+                               std::cv_status::timeout) {
+                    }
+                    impl_->SealCommittedEntriesIfIdle();
+                    impl_->cv.notify_all();
+                }
                 if (impl_->stop_requested && impl_->ready_entries.empty()) {
                     return;
                 }

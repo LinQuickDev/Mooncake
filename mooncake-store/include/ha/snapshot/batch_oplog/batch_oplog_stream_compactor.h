@@ -35,8 +35,13 @@ struct BatchOpLogStreamCompactorResourceOptions {
 
 struct BatchOpLogStreamCompactorPruningOptions {
     bool enabled{false};
-    uint64_t max_batches_per_round{5000};
-    std::chrono::milliseconds round_interval{1000};
+    // Batches deleted per range delete. Each round is one etcd range delete
+    // whose apply time grows with the key count, blocking every other etcd
+    // apply for that long; small rounds keep each pause short while the
+    // interval sets the pacing between them. The snapshots are validated
+    // once per pruning cycle, not once per round.
+    uint64_t max_batches_per_round{1000};
+    std::chrono::milliseconds round_interval{100};
 };
 
 // Builds and publishes batch OpLog snapshots for one per-master OpLog stream
