@@ -26,9 +26,14 @@
 #include <gtest/gtest.h>
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <mutex>
+#include <stdexcept>
 #include <string>
 #include <thread>
+#include <unordered_map>
 #include <vector>
 
 #include "tent/runtime/segment_manager.h"
@@ -38,7 +43,258 @@
 namespace mooncake {
 namespace tent {
 
+struct SegmentManagerTestPeer {
+    static void expire(SegmentManager& manager) {
+        manager.tl_remote_cache_.get().last_refresh -= std::chrono::hours(2);
+    }
+
+    static void timeout(SegmentManager& manager) {
+        manager.tl_remote_cache_.get().refresh_deadline -=
+            std::chrono::hours(1);
+    }
+
+    static auto result(SegmentManager& manager, SegmentID id) {
+        return manager.tl_remote_cache_.get().id_to_desc_map.at(id).refresh;
+    }
+
+    static void exceedQueueCapacity(SegmentManager& manager, SegmentID id) {
+        auto& entries = manager.tl_remote_cache_.get().id_to_desc_map;
+        const auto entry = entries.at(id);
+        for (SegmentID offset = 1; offset <= 4096; ++offset)
+            entries.emplace(id + offset, entry);
+    }
+};
+
 namespace {
+
+// Each fetch produces a distinguishable snapshot. Only the second fetch of
+// "slow" blocks, so a forced refetch can overtake the suspended TTL refresh.
+class RefreshRegistry final : public SegmentRegistry {
+   public:
+    Status getSegmentDesc(SegmentDescRef& desc,
+                          const std::string& name) override {
+        std::unique_lock lock(mu_);
+        int call = ++calls_[name];
+        cv_.notify_all();
+        if (call == 2) {
+            if (name == "missing") return Status::InvalidEntry(name);
+            if (name == "malformed") throw std::runtime_error("bad metadata");
+            if (name == "slow" && !cv_.wait_for(lock, std::chrono::seconds(5),
+                                                [&] { return released_; })) {
+                return Status::MetadataError("test wait timed out");
+            }
+        }
+        desc = std::make_shared<SegmentDesc>();
+        desc->name = name;
+        desc->type = SegmentType::Memory;
+        desc->machine_id = std::to_string(call);
+        return Status::OK();
+    }
+
+    Status putSegmentDesc(SegmentDescRef&) override { return Status::OK(); }
+    Status deleteSegmentDesc(const std::string&) override {
+        return Status::OK();
+    }
+
+    bool waitForSlowFetch() {
+        std::unique_lock lock(mu_);
+        return cv_.wait_for(lock, std::chrono::seconds(2),
+                            [&] { return calls_["slow"] >= 2; });
+    }
+
+    int calls(const std::string& name) {
+        std::lock_guard lock(mu_);
+        return calls_[name];
+    }
+
+    void release() {
+        std::lock_guard lock(mu_);
+        released_ = true;
+        cv_.notify_all();
+    }
+
+   private:
+    std::mutex mu_;
+    std::condition_variable cv_;
+    std::unordered_map<std::string, int> calls_;
+    bool released_ = false;
+};
+
+class RemoteRefreshTest : public ::testing::Test {
+   protected:
+    void SetUp() override {
+        auto fake = std::make_unique<RefreshRegistry>();
+        registry = fake.get();
+        manager = std::make_unique<SegmentManager>(std::move(fake));
+        slow = open("slow");
+    }
+    void TearDown() override { registry->release(); }
+
+    SegmentID open(const std::string& name) {
+        SegmentID id{};
+        EXPECT_TRUE(manager->openRemote(id, name).ok());
+        return id;
+    }
+
+    SegmentDescRef read(SegmentID id) {
+        SegmentDescRef desc;
+        EXPECT_TRUE(manager->getRemoteCached(desc, id).ok());
+        return desc;
+    }
+
+    auto startSlowRefresh() {
+        old = read(slow);
+        SegmentManagerTestPeer::expire(*manager);
+        EXPECT_EQ(read(slow), old);
+        EXPECT_TRUE(registry->waitForSlowFetch());
+        return SegmentManagerTestPeer::result(*manager, slow);
+    }
+
+    // Poll the publication flag, never the lookup path: a lookup could itself
+    // submit another batch or mask an eviction by loading synchronously.
+    template <class Result>
+    static bool ready(const Result& result) {
+        auto deadline =
+            std::chrono::steady_clock::now() + std::chrono::seconds(2);
+        while (result && !result->ready.load(std::memory_order_acquire)) {
+            if (std::chrono::steady_clock::now() > deadline) return false;
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        return result != nullptr;
+    }
+
+    std::unique_ptr<SegmentManager> manager;
+    RefreshRegistry* registry{};
+    SegmentID slow{};
+    SegmentDescRef old;
+};
+
+TEST_F(RemoteRefreshTest,
+       OneBatchRefreshesWholeTableAndPublishesIndependently) {
+    auto fast = open("fast");
+    auto extra = open("extra");
+    auto original = read(fast);
+    auto pending = startSlowRefresh();
+    for (int i = 0; i < 10; ++i) EXPECT_EQ(read(slow), old);
+    EXPECT_EQ(SegmentManagerTestPeer::result(*manager, slow), pending);
+    ASSERT_TRUE(ready(SegmentManagerTestPeer::result(*manager, fast)));
+    EXPECT_NE(read(fast), original);
+    EXPECT_EQ(registry->calls("fast"), 2);
+    auto added = read(extra);
+    registry->release();
+    ASSERT_TRUE(ready(pending));
+    EXPECT_NE(read(slow), old);
+    EXPECT_EQ(registry->calls("slow"), 2);
+    EXPECT_EQ(read(extra), added);
+    EXPECT_EQ(registry->calls("extra"), 1);
+    ASSERT_TRUE(old);
+    EXPECT_EQ(old->machine_id, "1");
+}
+
+TEST_F(RemoteRefreshTest, ErrorAndExceptionEvictOnlyTheFailedEntries) {
+    auto missing = open("missing");
+    auto malformed = open("malformed");
+    read(missing);
+    read(malformed);
+    startSlowRefresh();
+    for (auto id : {missing, malformed}) {
+        ASSERT_TRUE(ready(SegmentManagerTestPeer::result(*manager, id)));
+        auto recovered = read(id);
+        ASSERT_TRUE(recovered);
+        EXPECT_EQ(recovered->machine_id, "3");
+        EXPECT_EQ(read(id), recovered);
+    }
+    EXPECT_EQ(read(slow), old);
+}
+
+TEST_F(RemoteRefreshTest, ExplicitRetrySupersedesInFlightResult) {
+    auto pending = startSlowRefresh();
+    SegmentDescRef newer;
+    ASSERT_TRUE(manager
+                    ->withCachedSegment(
+                        slow, newer,
+                        [&](SegmentDesc* desc) {
+                            return desc == old.get()
+                                       ? Status::NeedsRefreshCache("stale")
+                                       : Status::OK();
+                        })
+                    .ok());
+    EXPECT_NE(newer, old);
+    registry->release();
+    ASSERT_TRUE(ready(pending));
+    EXPECT_EQ(read(slow), newer);
+    EXPECT_EQ(registry->calls("slow"), 3);
+}
+
+TEST_F(RemoteRefreshTest, VersionChangeRejectsLateResult) {
+    auto pending = startSlowRefresh();
+    ASSERT_TRUE(manager->invalidateAllCacheForRemote("slow").ok());
+    auto newer = read(slow);
+    EXPECT_NE(newer, old);
+    registry->release();
+    ASSERT_TRUE(ready(pending));
+    EXPECT_EQ(read(slow), newer);
+}
+
+TEST_F(RemoteRefreshTest, CloseCannotResurrectOldHandle) {
+    auto pending = startSlowRefresh();
+    ASSERT_TRUE(manager->closeRemote(slow).ok());
+    registry->release();
+    ASSERT_TRUE(ready(pending));
+    SegmentDescRef desc;
+    EXPECT_FALSE(manager->getRemoteCached(desc, slow).ok());
+    EXPECT_NE(open("slow"), slow);
+}
+
+TEST_F(RemoteRefreshTest, TimedOutRefreshCannotReplaceNewerLoad) {
+    auto pending = startSlowRefresh();
+    SegmentManagerTestPeer::timeout(*manager);
+    auto newer = read(slow);
+    EXPECT_NE(newer, old);
+    registry->release();
+    ASSERT_TRUE(ready(pending));
+    EXPECT_EQ(read(slow), newer);
+    EXPECT_EQ(registry->calls("slow"), 3);
+}
+
+TEST_F(RemoteRefreshTest, SubmittingThreadCanExitDuringRefresh) {
+    std::thread owner([&] { startSlowRefresh(); });
+    owner.join();
+    registry->release();
+    auto fresh = read(slow);
+    ASSERT_TRUE(fresh);
+    EXPECT_EQ(fresh->machine_id, "3");
+}
+
+TEST_F(RemoteRefreshTest, RejectedBatchFallsBackToSynchronousLookup) {
+    auto fast = open("fast");
+    auto first = read(fast);
+    SegmentManagerTestPeer::exceedQueueCapacity(*manager, fast);
+    SegmentManagerTestPeer::expire(*manager);
+    auto second = read(fast);
+    ASSERT_TRUE(second);
+    EXPECT_NE(second, first);
+    EXPECT_EQ(second->machine_id, "2");
+    EXPECT_FALSE(SegmentManagerTestPeer::result(*manager, fast));
+    EXPECT_EQ(read(fast), second);
+}
+
+TEST_F(RemoteRefreshTest, FailedColdEntryIsNotRenewedOnNextExpiry) {
+    auto missing = open("missing");
+    read(missing);
+    auto pending = startSlowRefresh();
+    ASSERT_TRUE(ready(SegmentManagerTestPeer::result(*manager, missing)));
+    registry->release();
+    ASSERT_TRUE(ready(pending));
+    // No lookup of "missing" between rounds: the next expiry must consume
+    // its previous failure before taking a new snapshot of the table.
+    SegmentManagerTestPeer::expire(*manager);
+    read(slow);
+    auto fresh = read(missing);
+    ASSERT_TRUE(fresh);
+    EXPECT_EQ(fresh->machine_id, "3");
+    EXPECT_FALSE(SegmentManagerTestPeer::result(*manager, missing));
+}
 
 std::unique_ptr<SegmentManager> makeManager() {
     // No registry: these tests never touch remote segments or

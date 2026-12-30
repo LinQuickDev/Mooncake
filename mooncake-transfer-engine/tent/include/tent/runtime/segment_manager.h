@@ -19,6 +19,7 @@
 #include <netdb.h>
 
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
@@ -32,9 +33,8 @@
 
 #include "tent/runtime/segment.h"
 
-// Fallback refresh interval for cached remote SegmentDesc. Invalidation
-// normally comes from the best-effort SegmentUpdate push; this TTL only bounds
-// staleness if a push is lost.
+// Trigger a refresh on the next lookup. Explicit invalidation takes priority
+// over any in-flight refresh, even if the TTL has not elapsed.
 #define TENT_SEGMENT_DESC_TTL_MS (60 * 60 * 1000)  // 1h
 
 namespace mooncake {
@@ -207,11 +207,26 @@ class SegmentManager {
                           const std::string &segment_name);
 
    private:
-    struct RemoteSegmentCache {
-        uint64_t last_refresh = 0;
-        uint64_t version = 0;
-        std::unordered_map<SegmentID, SegmentDescRef> id_to_desc_map;
+    friend struct SegmentManagerTestPeer;
+    using Clock = std::chrono::steady_clock;
+    struct RefreshQueue;
+    struct RefreshResult {
+        // A single worker publishes once. A ready null descriptor is failure.
+        std::atomic<bool> ready{false};
+        SegmentDescRef desc;
     };
+    struct CachedRemote {
+        SegmentDescRef desc;
+        std::shared_ptr<RefreshResult> refresh;
+    };
+    struct RemoteSegmentCache {
+        Clock::time_point last_refresh{};
+        Clock::time_point refresh_deadline{};
+        uint64_t version = 0;
+        std::unordered_map<SegmentID, CachedRemote> id_to_desc_map;
+    };
+    bool startRefresh(RemoteSegmentCache &cache, Clock::time_point now);
+    void subscribeRemote(const SegmentDescRef &desc);
 
    private:
     RWSpinlock lock_;
@@ -256,6 +271,11 @@ class SegmentManager {
     std::mutex local_json_cache_mu_;
     std::shared_ptr<const std::string> local_json_cache_;
     uint64_t local_json_cache_version_{0};
+
+    // Created only on the first nonempty TTL expiry. Stop and join before
+    // destroying any state used by getRemote().
+    std::once_flag refresh_once_;
+    std::unique_ptr<RefreshQueue> refresh_queue_;
 };
 }  // namespace tent
 }  // namespace mooncake

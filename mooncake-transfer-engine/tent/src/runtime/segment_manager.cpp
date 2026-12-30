@@ -14,9 +14,12 @@
 
 #include "tent/runtime/segment_manager.h"
 
-#include <cassert>
+#include <condition_variable>
+#include <deque>
+#include <exception>
 #include <filesystem>
 #include <set>
+#include <vector>
 
 #include "tent/common/status.h"
 #include "tent/runtime/control_plane.h"
@@ -32,6 +35,106 @@ uint64_t nextManagerId() {
 }
 }  // namespace
 
+// One admission per expired TLS table. Workers take individual handles so a
+// stalled peer does not hold back publication for every other peer. Neither
+// the queue nor a worker ever holds a pointer into a submitting thread's TLS.
+struct SegmentManager::RefreshQueue {
+    struct Item {
+        SegmentID handle;
+        std::weak_ptr<RefreshResult> result;
+    };
+    struct Batch {
+        uint64_t version;
+        Clock::time_point deadline;
+        std::vector<Item> items;
+    };
+
+    static constexpr size_t kWorkers = 4;
+    static constexpr size_t kMaxPending = 4096;
+
+    explicit RefreshQueue(SegmentManager &manager) : manager(manager) {
+        try {
+            for (size_t i = 0; i < kWorkers; ++i)
+                workers.emplace_back([this] { run(); });
+        } catch (...) {
+            shutdown();
+            throw;
+        }
+    }
+    ~RefreshQueue() { shutdown(); }
+
+    bool submit(Batch batch) {
+        {
+            std::lock_guard guard(mu);
+            if (stopping || batch.items.size() > kMaxPending - pending)
+                return false;
+            batches.push_back(std::move(batch));
+            pending += batches.back().items.size();
+        }
+        cv.notify_all();
+        return true;
+    }
+
+   private:
+    void shutdown() {
+        {
+            std::lock_guard guard(mu);
+            stopping = true;
+            batches.clear();
+        }
+        cv.notify_all();
+        for (auto &worker : workers) worker.join();
+    }
+
+    void run() {
+        for (;;) {
+            std::unique_lock lock(mu);
+            cv.wait(lock, [&] { return stopping || !batches.empty(); });
+            if (stopping) return;
+            auto &batch = batches.front();
+            const auto version = batch.version;
+            const auto deadline = batch.deadline;
+            auto item = std::move(batch.items.back());
+            batch.items.pop_back();
+            --pending;
+            if (batch.items.empty()) batches.pop_front();
+            lock.unlock();
+
+            if (item.result.expired()) continue;
+            auto valid = [&] {
+                return Clock::now() < deadline &&
+                       manager.version_.load(std::memory_order_acquire) ==
+                           version;
+            };
+            SegmentDescRef next;
+            try {
+                if (valid()) {
+                    auto status = manager.getRemote(next, item.handle);
+                    if (!status.ok()) next.reset();
+                    if (next && valid() && !item.result.expired())
+                        manager.subscribeRemote(next);
+                }
+            } catch (const std::exception &e) {
+                LOG_EVERY_N(WARNING, 100) << "Segment refresh failed for "
+                                          << item.handle << ": " << e.what();
+                next.reset();
+            }
+            if (auto result = item.result.lock()) {
+                if (valid()) result->desc = std::move(next);
+                result->ready.store(true, std::memory_order_release);
+            }
+        }
+    }
+
+    SegmentManager &manager;
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<Batch> batches;
+    size_t pending = 0;
+    bool stopping = false;
+    std::vector<std::thread> workers;
+};
+
 SegmentManager::SegmentManager(std::unique_ptr<SegmentRegistry> agent)
     : next_id_(1),
       version_(0),
@@ -42,7 +145,7 @@ SegmentManager::SegmentManager(std::unique_ptr<SegmentRegistry> agent)
     subscribers_ = std::make_shared<std::unordered_set<std::string>>();
 }
 
-SegmentManager::~SegmentManager() {}
+SegmentManager::~SegmentManager() { refresh_queue_.reset(); }
 
 Status SegmentManager::openRemote(SegmentID &handle,
                                   const std::string &segment_name) {
@@ -102,40 +205,106 @@ Status SegmentManager::getRemoteCached(SegmentDesc *&desc, SegmentID handle) {
     return Status::OK();
 }
 
+bool SegmentManager::startRefresh(RemoteSegmentCache &cache,
+                                  Clock::time_point now) {
+    if (cache.id_to_desc_map.empty()) return true;
+    // Includes queueing. The registry owns the underlying RPC timeout;
+    // this deadline prevents a late completion from extending a cache hit.
+    constexpr auto kTaskTimeout = std::chrono::seconds(10);
+    if (cache.id_to_desc_map.size() > RefreshQueue::kMaxPending) return false;
+    try {
+        std::call_once(refresh_once_, [this] {
+            refresh_queue_ = std::make_unique<RefreshQueue>(*this);
+        });
+        cache.refresh_deadline = now + kTaskTimeout;
+        RefreshQueue::Batch batch{cache.version, cache.refresh_deadline, {}};
+        batch.items.reserve(cache.id_to_desc_map.size());
+        for (auto &[id, entry] : cache.id_to_desc_map) {
+            entry.refresh = std::make_shared<RefreshResult>();
+            batch.items.push_back({id, entry.refresh});
+        }
+        return refresh_queue_->submit(std::move(batch));
+    } catch (const std::exception &e) {
+        LOG(WARNING) << "Could not schedule segment refresh: " << e.what();
+        return false;
+    }
+}
+
+void SegmentManager::subscribeRemote(const SegmentDescRef &desc) {
+    const auto &peer = desc->rpc_server_addr;
+    auto local = getLocal();
+    if (!peer.empty() && !local->rpc_server_addr.empty()) {
+        ControlClient::subscribeSegmentUpdateAsync(peer,
+                                                   local->rpc_server_addr);
+    } else {
+        LOG_EVERY_N(ERROR, 100)
+            << "Unexpected empty RPC address, peer: '" << peer << "', local: '"
+            << local->rpc_server_addr << "'";
+    }
+}
+
 Status SegmentManager::getRemoteCached(SegmentDescRef &desc, SegmentID handle) {
     auto &cache = tl_remote_cache_.get();
-    auto current_ts = getCurrentTimeInNano();
-    auto current_version = version_.load(std::memory_order_relaxed);
-    if (current_ts - cache.last_refresh >
-            static_cast<uint64_t>(TENT_SEGMENT_DESC_TTL_MS) * 1000000 ||
-        cache.version != current_version) {
-        cache.id_to_desc_map.clear();
-        cache.last_refresh = current_ts;
-        cache.version = current_version;
-    }
-    if (!cache.id_to_desc_map.count(handle)) {
-        SegmentDescRef desc_ref;
-        auto status = getRemote(desc_ref, handle);
-        if (!status.ok()) return status;
-        cache.id_to_desc_map[handle] = desc_ref;
+    const auto now = Clock::now();
+    const auto version = version_.load(std::memory_order_acquire);
+    auto &entries = cache.id_to_desc_map;
 
-        std::string peer_rpc_addr = desc_ref->rpc_server_addr;
-        std::string local_rpc_addr = getLocal()->rpc_server_addr;
-        if (!peer_rpc_addr.empty() && !local_rpc_addr.empty()) {
-            // Send a subscription request to enable proactive cache
-            // invalidation. This is a best-effort mechanism to reduce stale
-            // cache hits. Errors are logged and ignored; correctness should not
-            // depend on this.
-            ControlClient::subscribeSegmentUpdateAsync(peer_rpc_addr,
-                                                       local_rpc_addr);
-        } else {
-            LOG(ERROR) << "Unexpected empty RPC address, peer: '"
-                       << peer_rpc_addr << "', local: '" << local_rpc_addr
-                       << "'.";
+    // Erasing a TLS entry also discards its result slot, so even a retry
+    // within the same version cannot pick up an earlier completion.
+    auto consume = [&](CachedRemote &entry) {
+        if (!entry.refresh) return true;
+        if (!entry.refresh->ready.load(std::memory_order_acquire))
+            return now < cache.refresh_deadline;
+        auto refreshed = std::move(entry.refresh);
+        if (!refreshed->desc) return false;
+        entry.desc = std::move(refreshed->desc);
+        return true;
+    };
+
+    if (cache.version != version) {
+        entries.clear();
+        cache.version = version;
+        cache.last_refresh = now;
+    } else if (now - cache.last_refresh >=
+               std::chrono::milliseconds(TENT_SEGMENT_DESC_TTL_MS)) {
+        // Some cold entries may still have unconsumed results from the
+        // previous round. Never extend a failed entry into a new round.
+        for (auto it = entries.begin(); it != entries.end();) {
+            if (consume(it->second))
+                ++it;
+            else
+                it = entries.erase(it);
         }
+        if (!startRefresh(cache, now)) {
+            LOG_EVERY_N(WARNING, 100) << "Segment refresh unavailable; "
+                                         "falling back to synchronous lookup";
+            entries.clear();
+        }
+        cache.last_refresh = now;
     }
-    desc = cache.id_to_desc_map[handle];
-    assert(desc);
+
+    auto it = entries.find(handle);
+    if (it != entries.end()) {
+        const bool refreshing = it->second.refresh != nullptr;
+        if (consume(it->second)) {
+            // A close or update may race with scheduling or publication.
+            // Keep the extra version check off the ordinary hit path.
+            if (!refreshing ||
+                version_.load(std::memory_order_acquire) == version) {
+                desc = it->second.desc;
+                return Status::OK();
+            }
+        }
+        entries.erase(it);
+    }
+
+    SegmentDescRef fresh;
+    auto status = getRemote(fresh, handle);
+    if (!status.ok()) return status;
+    if (!fresh) return Status::InvalidEntry("Empty remote segment descriptor");
+    entries.emplace(handle, CachedRemote{fresh, nullptr});
+    subscribeRemote(fresh);
+    desc = std::move(fresh);
     return Status::OK();
 }
 
