@@ -403,6 +403,14 @@ if(USE_TCP)
                                                          gtest_main)
   add_test(NAME tcp_write_visibility_test COMMAND tcp_write_visibility_test)
 
+  add_executable(tcp_socket_options_test
+                 ${WORKSPACE}/tcp_socket_options_test.cpp)
+  target_compile_definitions(tcp_socket_options_test
+                             PRIVATE MOONCAKE_TCP_TRANSPORT_TEST_HOOKS)
+  target_link_libraries(tcp_socket_options_test PUBLIC transfer_engine gtest
+                                                       gtest_main)
+  add_test(NAME tcp_socket_options_test COMMAND tcp_socket_options_test)
+
   if(USE_CUDA)
     add_executable(tcp_cuda_staging_test ${WORKSPACE}/tcp_cuda_staging_test.cpp)
     target_compile_definitions(tcp_cuda_staging_test
@@ -723,6 +731,12 @@ if(USE_UB)
                                   pthread)
   target_include_directories(ub_large_seg_unit_test PRIVATE ${urma_INCLUDE_DIR})
   add_test(NAME ub_large_seg_unit_test COMMAND ub_large_seg_unit_test)
+
+  add_executable(ub_obmm_unit_test ${WORKSPACE}/ub_obmm_unit_test.cpp)
+  target_link_libraries(ub_obmm_unit_test PUBLIC transfer_engine gtest
+                                                 gtest_main glog::glog pthread)
+  target_include_directories(ub_obmm_unit_test PRIVATE ${urma_INCLUDE_DIR})
+  add_test(NAME ub_obmm_unit_test COMMAND ub_obmm_unit_test)
 
   # Device identity when a UB device fails to initialize (#6053). The end-to-end
   # case needs the mock URMA device, so skip it when linking real liburma.
