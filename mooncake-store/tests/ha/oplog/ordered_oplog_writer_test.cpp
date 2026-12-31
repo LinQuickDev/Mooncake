@@ -2033,7 +2033,7 @@ TEST(OrderedOpLogWriterLingerTest, FullRecordSealsWithoutWaiting) {
 TEST(OrderedOpLogWriterLingerTest, BacklogSealsWhenInFlightRecordDone) {
     FakeBatchWriter storage;
     OrderedOpLogWriter writer(
-        OrderedOpLogWriterConfig{.max_entries_per_batch = 1024,
+        OrderedOpLogWriterConfig{.max_entries_per_batch = 3,
                                  .batch_linger = std::chrono::seconds(30)},
         [&](const OpLogBatchRecord& batch,
             const DurablePrefix& expected_prefix) {
@@ -2041,11 +2041,16 @@ TEST(OrderedOpLogWriterLingerTest, BacklogSealsWhenInFlightRecordDone) {
         });
     writer.Start();
     storage.BlockWrites();
-    auto first = writer.Reserve();
-    ASSERT_TRUE(first.has_value());
-    ASSERT_TRUE(
-        writer.Commit(std::move(*first), MakeEntry("k1"), [](const auto&) {})
-            .has_value());
+    // A full record is sealed without lingering, so this one reaches the
+    // blocked storage right away.
+    for (const char* key : {"k1", "k1b", "k1c"}) {
+        auto reservation = writer.Reserve();
+        ASSERT_TRUE(reservation.has_value());
+        ASSERT_TRUE(
+            writer.Commit(std::move(*reservation), MakeEntry(key),
+                          [](const auto&) {})
+                .has_value());
+    }
     ASSERT_TRUE(storage.WaitForBlockedWrite());
     for (const char* key : {"k2", "k3"}) {
         auto reservation = writer.Reserve();
@@ -2061,7 +2066,7 @@ TEST(OrderedOpLogWriterLingerTest, BacklogSealsWhenInFlightRecordDone) {
     ASSERT_TRUE(storage.WaitForWrites(2));
     const auto batches = storage.Batches();
     ASSERT_EQ(2u, batches.size());
-    EXPECT_EQ(1u, batches[0].entries.size());
+    EXPECT_EQ(3u, batches[0].entries.size());
     EXPECT_EQ(2u, batches[1].entries.size());
     writer.Stop();
 }
