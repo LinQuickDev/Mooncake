@@ -66,8 +66,8 @@ class SegmentManager {
 
     Status getRemote(SegmentDescRef &desc, const std::string &segment_name);
 
-    // Invalidates the thread-local cache.
-    // This only affects the calling thread's cache.
+    // Evict this thread's entry and revoke any shared refresh for the handle.
+    // Other threads retain their independently cached descriptors.
     Status invalidateRemote(SegmentID handle);
 
     // Invalidates all threads' caches.
@@ -201,7 +201,16 @@ class SegmentManager {
     void addSubscriber(const std::string &subscriber_addr);
 
    private:
-    Status getRemote(SegmentDescRef &desc, SegmentID handle);
+    struct RemoteHandle {
+        explicit RemoteHandle(const std::string &name) : name(name) {}
+        const std::string name;
+        // Survives flight pruning so invalidation also fences unconsumed slots.
+        std::atomic<uint64_t> generation{0};
+    };
+
+    struct CachedRemote;
+    Status getRemote(SegmentDescRef &desc, SegmentID handle,
+                     CachedRemote *cold = nullptr);
 
     Status makeFileRemote(SegmentDescRef &desc,
                           const std::string &segment_name);
@@ -210,14 +219,38 @@ class SegmentManager {
     friend struct SegmentManagerTestPeer;
     using Clock = std::chrono::steady_clock;
     struct RefreshQueue;
+    // Internal log counters. A submitted flight can serve many TLS waiters.
+    struct RefreshStats {
+        size_t queued_flights = 0, inflight_flights = 0, table_size = 0;
+        size_t completed_flights = 0, waiters = 0;
+        uint64_t submitted_batches_total = 0, rejected_batches_total = 0;
+        uint64_t rejected_items_total = 0, requested_waiters_total = 0;
+        uint64_t adopted_waiters_total = 0, coalesced_waiters_total = 0;
+        uint64_t submitted_flights_total = 0, started_flights_total = 0;
+        uint64_t finished_flights_total = 0, ok_flights_total = 0;
+        uint64_t failed_flights_total = 0, skipped_flights_total = 0;
+        uint64_t cancelled_queued_total = 0, pruned_flights_total = 0;
+        uint64_t waiters_accepted_total = 0, waiters_discarded_total = 0;
+        uint64_t queries_total = 0, subscriptions_total = 0;
+        uint64_t sync_queries_total = 0, sync_subscriptions_total = 0;
+        uint64_t stale_served_total = 0, results_consumed_total = 0;
+        uint64_t results_empty_total = 0, wait_expired_total = 0;
+        uint64_t version_discarded_total = 0;
+    };
+    RefreshStats refreshStats() const;
     struct RefreshResult {
-        // A single worker publishes once. A ready null descriptor is failure.
+        // One producer per slot. A ready null descriptor is failure.
         std::atomic<bool> ready{false};
         SegmentDescRef desc;
+        uint64_t flight_id = 0;
+        uint64_t batch_id = 0;
     };
     struct CachedRemote {
         SegmentDescRef desc;
         std::shared_ptr<RefreshResult> refresh;
+        std::shared_ptr<RemoteHandle> source;
+        uint64_t generation = 0;
+        uint64_t loaded_after = 0;
     };
     struct RemoteSegmentCache {
         Clock::time_point last_refresh{};
@@ -226,15 +259,22 @@ class SegmentManager {
         std::unordered_map<SegmentID, CachedRemote> id_to_desc_map;
     };
     bool startRefresh(RemoteSegmentCache &cache, Clock::time_point now);
-    void subscribeRemote(const SegmentDescRef &desc);
+    bool subscribeRemote(const SegmentDescRef &desc);
+    Clock::time_point refreshNow() const {
+        return refresh_now_ ? refresh_now_() : Clock::now();
+    }
 
    private:
     RWSpinlock lock_;
-    std::unordered_map<SegmentID, std::string> id_to_name_map_;
+    std::unordered_map<SegmentID, std::shared_ptr<RemoteHandle>>
+        remote_handles_;
     std::unordered_map<std::string, SegmentID> name_to_id_map_;
     std::atomic<SegmentID> next_id_;
 
     std::atomic<uint64_t> version_;
+    // Mapping churn invalidates TLS tables, but does not invalidate an
+    // unrelated cold lookup. Only a remote update fences all such lookups.
+    std::atomic<uint64_t> remote_updates_{0};
 
     // Current published snapshot of the local SegmentDesc. Replaced wholesale
     // by updateLocal(); never mutated in place. local_desc_lock_ only guards
@@ -272,8 +312,11 @@ class SegmentManager {
     std::shared_ptr<const std::string> local_json_cache_;
     uint64_t local_json_cache_version_{0};
 
-    // Created only on the first nonempty TTL expiry. Stop and join before
-    // destroying any state used by getRemote().
+    // Optional test overrides, set before submitting any refresh.
+    std::function<Clock::time_point()> refresh_now_;
+    std::function<void(const SegmentDescRef &)> refresh_subscribe_;
+    // The coordinator exists for the manager's lifetime. Threads start on
+    // the first nonempty expiry and stop before registry destruction.
     std::once_flag refresh_once_;
     std::unique_ptr<RefreshQueue> refresh_queue_;
 };
