@@ -471,17 +471,27 @@ TEST_F(RemoteRefreshTest, ColdLoadIgnoresUnrelatedMappingChanges) {
     EXPECT_EQ(stats().table_size, 0);
 }
 
-TEST_F(RemoteRefreshTest, RemoteUpdateFencesInProgressColdLoad) {
+TEST_F(RemoteRefreshTest, RemoteUpdateDuringColdLoadTakesEffectOnNextLookup) {
     auto id = open("target");
     registry->blockOnCall(1, "target");
-    SegmentDescRef result;
-    std::thread client([&] { result = read(id); });
-    EXPECT_TRUE(registry->waitForFetch("target", 1));
-    EXPECT_TRUE(manager->invalidateAllCacheForRemote("target").ok());
-    registry->release();
-    client.join();
-    ASSERT_TRUE(result);
-    EXPECT_EQ(result->machine_id, "2");
+    std::thread notifier([&] {
+        EXPECT_TRUE(registry->waitForFetch("target", 1));
+        EXPECT_TRUE(manager->invalidateAllCacheForRemote("target").ok());
+        registry->release();
+    });
+    auto first = read(id);
+    notifier.join();
+    ASSERT_TRUE(first);
+    EXPECT_EQ(first->machine_id, "1");
+    EXPECT_EQ(registry->calls("target"), 1);
+    EXPECT_EQ(stats().sync_queries_total, 1);
+
+    // The same TLS table must notice the version change on its next lookup.
+    auto second = read(id);
+    ASSERT_TRUE(second);
+    EXPECT_EQ(second->machine_id, "2");
+    EXPECT_EQ(read(id), second);
+    EXPECT_EQ(registry->calls("target"), 2);
     EXPECT_EQ(stats().sync_queries_total, 2);
     EXPECT_EQ(stats().table_size, 0);
 }

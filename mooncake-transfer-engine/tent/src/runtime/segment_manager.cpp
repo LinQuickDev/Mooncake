@@ -849,34 +849,22 @@ Status SegmentManager::getRemoteCached(SegmentDescRef &desc, SegmentID handle) {
         entries.erase(it);
     }
 
-    // Cold loads and explicit retries neither join nor populate the flight
-    // table. Retry once if this handle was revoked or a remote update raced
-    // the fetch. Unrelated opens/closes merely age out the TLS version tag.
-    for (int attempt = 0; attempt < 2; ++attempt) {
-        const auto updates = remote_updates_.load(std::memory_order_acquire);
-        const auto current = version_.load(std::memory_order_acquire);
-        if (cache.version != current)
-            refresh_queue_->resetCache(cache, current, Clock::now());
-        CachedRemote fresh;
-        fresh.loaded_after =
-            refresh_queue_->last_id.load(std::memory_order_acquire);
-        refresh_queue_->sync_queries.fetch_add(1, std::memory_order_relaxed);
-        auto status = getRemote(fresh.desc, handle, &fresh);
-        if (!status.ok()) return status;
-        if (!fresh.desc)
-            return Status::InvalidEntry("Empty remote segment descriptor");
-        if (updates != remote_updates_.load(std::memory_order_acquire) ||
-            fresh.generation !=
-                fresh.source->generation.load(std::memory_order_acquire))
-            continue;
-        if (subscribeRemote(fresh.desc))
-            refresh_queue_->sync_subscriptions.fetch_add(
-                1, std::memory_order_relaxed);
-        desc = fresh.desc;
-        entries.emplace(handle, std::move(fresh));
-        return Status::OK();
-    }
-    return Status::InvalidEntry("Remote segment changed during lookup");
+    // A synchronous load bypasses flights. Keep the original TLS version
+    // tag so the next lookup observes any update that raced this fetch.
+    CachedRemote fresh;
+    fresh.loaded_after =
+        refresh_queue_->last_id.load(std::memory_order_acquire);
+    refresh_queue_->sync_queries.fetch_add(1, std::memory_order_relaxed);
+    auto status = getRemote(fresh.desc, handle, &fresh);
+    if (!status.ok()) return status;
+    if (!fresh.desc)
+        return Status::InvalidEntry("Empty remote segment descriptor");
+    entries.emplace(handle, fresh);
+    if (subscribeRemote(fresh.desc))
+        refresh_queue_->sync_subscriptions.fetch_add(1,
+                                                     std::memory_order_relaxed);
+    desc = std::move(fresh.desc);
+    return Status::OK();
 }
 
 Status SegmentManager::getRemote(SegmentDescRef &desc, SegmentID handle,
@@ -928,7 +916,6 @@ Status SegmentManager::invalidateAllCacheForRemote(
     // introduce additional complexity and might slightly degrade the
     // fast-path performance of `getRemoteCached`.
     (void)segment_name;
-    remote_updates_.fetch_add(1, std::memory_order_release);
     refresh_queue_->invalidateAll();
     return Status::OK();
 }

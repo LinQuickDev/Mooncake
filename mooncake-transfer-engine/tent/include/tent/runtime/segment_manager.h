@@ -272,9 +272,6 @@ class SegmentManager {
     std::atomic<SegmentID> next_id_;
 
     std::atomic<uint64_t> version_;
-    // Mapping churn invalidates TLS tables, but does not invalidate an
-    // unrelated cold lookup. Only a remote update fences all such lookups.
-    std::atomic<uint64_t> remote_updates_{0};
 
     // Current published snapshot of the local SegmentDesc. Replaced wholesale
     // by updateLocal(); never mutated in place. local_desc_lock_ only guards
